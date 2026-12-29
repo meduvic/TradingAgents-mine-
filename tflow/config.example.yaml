@@ -1,0 +1,109 @@
+# =============================================================================
+# TFlow — إعدادات البوت
+# انسخ هذا الملف إلى config.yaml ثم عدّل القيم.
+#   cp config.example.yaml config.yaml
+# كل مفتاح هنا مذكور في الكتالوج (الخطوات 6–23). القيم الافتراضية آمنة:
+#   dry_run: true  ولا تداول حقيقي بدون تعديلها يدوياً.
+# =============================================================================
+
+# الرموز التي يُسمح للبوت بالتداول فيها (خطوة 4: أعلى حجم فقط)
+symbols:
+  - BTC/USDT
+  - ETH/USDT
+
+timeframe: 1h            # إطار الدخول
+higher_timeframe: 4h     # إطار تأكيد الاتجاه (خطوة 15)
+
+exchange:
+  id: binance            # أي منصة تدعمها ccxt
+  market_type: swap      # spot | swap  (swap = عقود دائمة)
+  sandbox: false         # true لبيئة الاختبار الخاصة بالمنصة
+  api_key_env: TFLOW_API_KEY     # لا تكتب المفتاح هنا — في .env فقط
+  secret_env: TFLOW_API_SECRET
+
+data:
+  source: ccxt           # ccxt | csv | synthetic
+  cache_dir: data/cache
+  synthetic_bars: 6000   # للعرض والاختبارات دون إنترنت
+  synthetic_seed: 42
+
+strategy:
+  name: breakout         # breakout | trend | meanrev
+  params:                # عدّل قليلاً فقط — كل معامل إضافي = خطر إفراط
+    donchian: 20
+    range_lookback: 20
+    bb_period: 20
+    bb_std: 2.0
+    kc_period: 20
+    kc_mult: 1.5
+    squeeze_lookback: 6
+    atr_period: 14
+    adx_period: 14
+    adx_min: 25
+    volume_mult: 1.5
+    volume_ma: 20
+    atr_filter_ratio: 0.5      # لا تدخل إذا كان ATR > 50% من نطاق الضغط
+    trend_ema_fast: 50
+    trend_ema_slow: 200
+    rsi_period: 14
+    rsi_long_min: 50
+    rsi_short_max: 50
+    rsi_oversold: 30
+    rsi_overbought: 70
+    atr_stop_mult: 2.0
+    tp1_range_mult: 1.5        # الهدف الأول = 1.5× عرض النطاق
+    tp2_range_mult: 3.0        # الهدف الثاني = 3× عرض النطاق
+    time_exit_bars: 10         # خروج زمني بعد 10 شموع
+
+risk:
+  start_equity: 10000        # رأس المال الورقي/المرجعي
+  risk_per_trade: 0.0125     # 1.25% لكل صفقة (الكتالوج: 1–1.5% كحد أقصى)
+  max_leverage: 3            # سقف الرافعة
+  hard_stop_pct: 0.05        # 5% كحد أقصى للخسارة في صفقة واحدة
+  max_open_positions: 2
+  min_notional: 10           # أقل قيمة أمر مقبولة
+  max_notional: 25000
+  max_daily_trades: 6        # حماية من فرط التداول
+  tp1_fraction: 0.5          # اخرج 50% عند الهدف الأول
+  move_stop_to_be_after_tp1: true
+
+# دوائر الأمان (خطوة 19)
+circuit_breakers:
+  enabled: true
+  daily: 0.03                # -3%  → إيقاف حتى الغد
+  weekly: 0.07               # -7%  → إيقاف حتى الاثنين
+  monthly: 0.15              # -15% → إيقاف كامل + إعادة ضبط يدوية
+
+# تكاليف واقعية — لا تجعلها صفراً (خطوة 8 / التحذير 4)
+costs:
+  fee_pct: 0.0006            # 0.06% لكل جانب
+  slippage_pct: 0.0005       # 0.05% انزلاق لكل تنفيذ
+  funding_pct_per_day: 0.0   # ضع قيمة موجبة لمحاكاة تمويل العقود الدائمة
+
+engine:
+  fill_on: next_open         # الإشارة على الإغلاق، والتنفيذ عند فتح الشمعة التالية
+  warmup_bars: 220           # شموع كافية لحساب EMA200
+  allow_short: true
+
+live:
+  poll_seconds: 30
+  state_dir: state           # حالة البوت + دوائر الأمان + مفتاح الإيقاف
+  log_dir: logs              # سجل كل قرار (JSONL)
+  report_dir: reports
+  dry_run: true              # ⚠️ لا تجعلها false قبل 30 يوم ورقي ناجح
+  data_source: ccxt
+  max_bars_stale: 2
+
+alerts:
+  enabled: true
+  telegram_token_env: TFLOW_TELEGRAM_TOKEN
+  telegram_chat_env: TFLOW_TELEGRAM_CHAT
+  heartbeat_hours: 12
+
+validation:
+  oos_fraction: 0.3
+  walk_forward_windows: 4
+  permutation_runs: 200
+  monte_carlo_runs: 500
+  seed: 7
+  objective: sharpe

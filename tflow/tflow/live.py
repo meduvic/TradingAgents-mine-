@@ -1,0 +1,638 @@
+"""Live / paper trading loop (catalog steps 20–23).
+
+The runner does exactly one thing per closed candle:
+
+    1. read the last *closed* bars (never the forming one)
+    2. manage an open position (stop → target → strategy exit → time exit)
+    3. ask the circuit breakers whether trading is allowed at all
+    4. size any new signal from the stop, place the order, place the stop order
+    5. append the decision to the log, alert Telegram, persist state
+
+A restart resumes from ``state/live-<symbol>-<tf>.json``, so the bot never
+"forgets" it is in a position. ``state/HALT`` stops everything instantly.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+import pandas as pd
+
+from .alerts import Notifier, format_trade
+from .broker import BotState, CcxtExecutor, Executor, Fill, PaperExecutor
+from .config import Config
+from .data import DataSource, normalize_ohlcv, prepare_multi_timeframe, timeframe_to_offset
+from .regime import detect as detect_regime
+from .risk import CircuitBreakers, is_halted, size_position
+from .strategies.base import Strategy
+
+log = logging.getLogger("tflow.live")
+
+
+# --------------------------------------------------------------------------- #
+# feeds
+# --------------------------------------------------------------------------- #
+
+
+class Feed(Protocol):
+    def history(self, symbol: str, timeframe: str, bars: int) -> pd.DataFrame: ...
+
+    @property
+    def exhausted(self) -> bool: ...
+
+    def advance(self) -> bool: ...
+
+
+class CcxtFeed:
+    """Live candles from the exchange with a local cache fallback."""
+
+    exhausted = False
+
+    def __init__(self, source: DataSource, bars: int = 600, poll_seconds: int = 30) -> None:
+        self.source = source
+        self.bars = bars
+        self.poll_seconds = poll_seconds
+
+    def history(self, symbol: str, timeframe: str, bars: int | None = None) -> pd.DataFrame:
+        df = self.source.load(symbol, timeframe, bars=bars or self.bars)
+        return _drop_unclosed(df, timeframe)
+
+    def advance(self) -> bool:
+        time.sleep(self.poll_seconds)
+        return True
+
+
+class ReplayFeed:
+    """Deterministic candle-by-candle replay (paper trading, CI, demos)."""
+
+    def __init__(self, df: pd.DataFrame, *, warmup: int = 240) -> None:
+        self._df = normalize_ohlcv(df)
+        self.cursor = min(warmup, max(1, len(self._df) - 1))
+
+    def history(self, symbol: str, timeframe: str, bars: int | None = None) -> pd.DataFrame:
+        return self._df.iloc[: self.cursor]
+
+    @property
+    def exhausted(self) -> bool:
+        return self.cursor >= len(self._df)
+
+    def advance(self) -> bool:
+        if self.exhausted:
+            return False
+        self.cursor += 1
+        return True
+
+    @property
+    def clock(self) -> pd.Timestamp:
+        return self._df.index[self.cursor - 1]
+
+
+def _drop_unclosed(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+    """Remove the still-forming last candle so decisions only use closed data."""
+    if df.empty:
+        return df
+    tf = timeframe_to_offset(timeframe)
+    now = pd.Timestamp.now(tz="UTC").floor(tf)
+    last = df.index[-1]
+    if last + tf > now:
+        return df.iloc[:-1]
+    return df
+
+
+# --------------------------------------------------------------------------- #
+# bot
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Decision:
+    ts: str
+    action: str
+    reason: str
+    symbol: str
+    price: float | None = None
+    qty: float | None = None
+    equity: float | None = None
+    regime: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ts": self.ts,
+            "action": self.action,
+            "reason": self.reason,
+            "symbol": self.symbol,
+            "price": self.price,
+            "qty": self.qty,
+            "equity": self.equity,
+            "regime": self.regime,
+            "details": self.details,
+        }
+
+
+class TradingBot:
+    def __init__(
+        self,
+        config: Config,
+        strategy: Strategy,
+        feed: Feed,
+        executor: Executor,
+        *,
+        symbol: str,
+        root: str | Path = ".",
+        notifier: Notifier | None = None,
+        dry_run: bool = True,
+        state: BotState | None = None,
+    ) -> None:
+        self.config = config
+        self.strategy = strategy
+        self.feed = feed
+        self.executor = executor
+        self.symbol = symbol
+        self.root = Path(root)
+        self.notifier = notifier or Notifier(
+            config.alerts.telegram_token_env, config.alerts.telegram_chat_env, config.alerts.enabled
+        )
+        self.dry_run = dry_run
+
+        paths = config.live.paths(self.root)
+        self.state_dir = paths["state"]
+        self.log_dir = paths["logs"]
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        slug = symbol.replace("/", "").replace(":", "_").lower()
+        self.state_path = self.state_dir / f"live-{slug}-{config.timeframe}.json"
+        self.breakers = CircuitBreakers(
+            config.circuit_breakers, self.state_dir / "breakers.json"
+        )
+        self.state = state or BotState.load(self.state_path)
+        if not self.state.symbol:
+            self.state.symbol = symbol
+        if self.state.equity <= 0:
+            self.state.equity = float(config.risk.start_equity)
+        self.decisions: list[Decision] = []
+        self._warned: set[str] = set()
+
+    # -- persistence ------------------------------------------------------- #
+
+    def save(self) -> None:
+        self.state.save(self.state_path)
+        self.breakers.save()
+
+    def _log_decision(self, decision: Decision, *, console: bool = True) -> None:
+        self.decisions.append(decision)
+        day = decision.ts[:10]
+        path = self.log_dir / f"decisions-{day}.jsonl"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(decision.to_dict(), default=str, ensure_ascii=False) + "\n")
+        if not console:
+            log.debug("%s %s %s", decision.action, self.symbol, decision.reason)
+            return
+        log_fn = log.warning if decision.action in ("halt", "error", "breaker") else log.info
+        log_fn("%s %s %s @ %s (%s)", decision.action, self.symbol, decision.reason,
+               f"{decision.price:,.4f}" if decision.price else "-", decision.regime)
+
+    def _alert(self, level: str, title: str, body: str = "") -> None:
+        self.notifier.send(level, title, body, dry_run=self.dry_run)
+
+    # -- market view ------------------------------------------------------- #
+
+    def _prepare(self, frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+        prepared = prepare_multi_timeframe(
+            frame,
+            higher_timeframe=self.config.higher_timeframe,
+            fast=int(self.strategy.params["trend_ema_fast"]),
+            slow=int(self.strategy.params["trend_ema_slow"]),
+        )
+        regimes = detect_regime(
+            prepared,
+            fast=int(self.strategy.params["trend_ema_fast"]),
+            slow=int(self.strategy.params["trend_ema_slow"]),
+            adx_min=max(15.0, float(self.strategy.params["adx_min"]) - 5.0),
+        )
+        signals = self.strategy.prepare(prepared)
+        signals = signals.join(regimes[["regime", "trend_score"]], how="left")
+        signals = signals.replace([np.inf, -np.inf], np.nan)
+        return signals, regimes.iloc[-1]
+
+    # -- position management ---------------------------------------------- #
+
+    def _close(self, qty: float, price: float, reason: str, *, final: bool = False) -> bool:
+        pos = self.state.position
+        if not pos:
+            return False
+        side = "sell" if pos["side"] == "long" else "buy"
+        qty = min(qty, float(pos["qty"]))
+        if qty <= 0:
+            return False
+        fill: Fill = self.executor.market_order(
+            self.symbol, side, qty, ref_price=price, reason=reason, reduce_only=True
+        )
+        sign = 1 if pos["side"] == "long" else -1
+        pnl = (fill.price - float(pos["entry"])) * qty * sign - fill.fee
+        pos["qty"] = float(pos["qty"]) - qty
+        pos["realized"] = float(pos.get("realized", 0.0)) + pnl
+        pos["fees"] = float(pos.get("fees", 0.0)) + fill.fee
+        self.state.equity += pnl
+        self.state.realized_pnl += pnl
+        self.state.total_fees += fill.fee
+
+        if final or pos["qty"] <= 1e-12:
+            self.state.trades += 1
+            if float(pos["realized"]) > 0:
+                self.state.wins += 1
+            self._alert(
+                "trade",
+                f"إغلاق {'شراء' if pos['side'] == 'long' else 'بيع'} {self.symbol}",
+                f"reason: `{reason}`\nPnL: `{pos['realized']:+,.2f}`\n"
+                f"equity: `{self.state.equity:,.2f}`",
+            )
+            try:
+                self.executor.cancel_all(self.symbol)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self.state.position = None
+        return True
+
+    def _manage(self, bar: pd.Series, row: pd.Series, ts: pd.Timestamp) -> bool:
+        """Returns True if a position was closed this bar."""
+        pos = self.state.position
+        if not pos:
+            return False
+        pos["bars_held"] = int(pos.get("bars_held", 0)) + 1
+        side = pos["side"]
+        stop = float(pos["stop"])
+        o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+
+        gapped = (o <= stop) if side == "long" else (o >= stop)
+        touched = (l <= stop) if side == "long" else (h >= stop)
+        if gapped or touched:
+            return self._close(float(pos["qty"]), o if gapped else stop, "stop-gap" if gapped else "stop")
+
+        for target in pos.get("targets", []):
+            if target.get("filled"):
+                continue
+            hit = (h >= float(target["price"])) if side == "long" else (l <= float(target["price"]))
+            if not hit:
+                continue
+            qty = float(pos["qty"]) * float(target["fraction"])
+            if qty * c < self.config.risk.min_notional:
+                continue
+            self._close(qty, float(target["price"]), target.get("label", "tp"))
+            target["filled"] = True
+            if target.get("label") == "tp1" and self.config.risk.move_stop_to_be_after_tp1:
+                pos = self.state.position
+                if pos:
+                    entry = float(pos["entry"])
+                    buffer = 0.1 * float(pos.get("risk_per_unit", 0.0))
+                    pos["stop"] = (
+                        max(float(pos["stop"]), entry + buffer)
+                        if side == "long"
+                        else min(float(pos["stop"]), entry - buffer)
+                    )
+            break
+
+        pos = self.state.position
+        if pos and pos["qty"] > 1e-12:
+            strat_exit = bool(row.get("exit_long" if side == "long" else "exit_short"))
+            timed_out = int(pos.get("bars_held", 0)) >= int(self.strategy.params["time_exit_bars"])
+            if strat_exit:
+                return self._close(float(pos["qty"]), c, "strategy", final=True)
+            if timed_out:
+                return self._close(float(pos["qty"]), c, "time", final=True)
+        return False
+
+    # -- entry ------------------------------------------------------------- #
+
+    def _entry(self, row: pd.Series, price: float, side: str, regime: str, ts: pd.Timestamp) -> bool:
+        stop_raw = float(row.get("stop_long" if side == "long" else "stop_short", np.nan))
+        if not np.isfinite(stop_raw):
+            return False
+        sizing = size_position(
+            equity=self.state.equity,
+            entry=price,
+            stop=stop_raw,
+            side=side,
+            cfg=self.config.risk,
+        )
+        if not sizing.ok:
+            self._log_decision(
+                Decision(ts.isoformat(), "reject", sizing.reject_reason, self.symbol, price, sizing.qty,
+                         self.state.equity, regime, {"sizing": sizing.to_dict()})
+            )
+            return False
+
+        order_side = "buy" if side == "long" else "sell"
+        fill = self.executor.market_order(
+            self.symbol,
+            order_side,
+            sizing.qty,
+            ref_price=price,
+            reason=str(row.get("reason") or f"{self.strategy.name}-entry"),
+        )
+        width = float(row.get("range_width", np.nan))
+        sgn = 1 if side == "long" else -1
+        targets = []
+        if np.isfinite(width) and width > 0:
+            targets = [
+                {
+                    "price": fill.price + sgn * width * float(self.strategy.params["tp1_range_mult"]),
+                    "fraction": float(self.config.risk.tp1_fraction),
+                    "label": "tp1",
+                    "filled": False,
+                },
+                {
+                    "price": fill.price + sgn * width * float(self.strategy.params["tp2_range_mult"]),
+                    "fraction": 1.0 - float(self.config.risk.tp1_fraction),
+                    "label": "tp2",
+                    "filled": False,
+                },
+            ]
+
+        self.state.equity -= fill.fee
+        self.state.total_fees += fill.fee
+        self.state.position = {
+            "side": side,
+            "qty": fill.qty,
+            "initial_qty": fill.qty,
+            "entry": fill.price,
+            "stop": sizing.stop,
+            "initial_stop": sizing.stop,
+            "risk_per_unit": abs(fill.price - sizing.stop),
+            "targets": targets,
+            "bars_held": 0,
+            "opened_at": fill.ts,
+            "reason": str(row.get("reason") or self.strategy.name),
+            "realized": 0.0,
+            "fees": fill.fee,
+        }
+        self.breakers.register_trade(ts)
+
+        stop_id = None
+        try:
+            stop_id = self.executor.protective_stop(self.symbol, side, fill.qty, sizing.stop)
+        except Exception as exc:  # a missing protective stop is an emergency
+            self._alert("error", "فشل وضع وقف الخسارة", f"`{exc}` — إغلاق المركز فوراً")
+            self._close(fill.qty, price, "no-protective-stop", final=True)
+            return False
+        if stop_id:
+            self.state.position["stop_order_id"] = stop_id  # type: ignore[index]
+
+        self._log_decision(
+            Decision(
+                ts.isoformat(), "entry", str(row.get("reason") or self.strategy.name),
+                self.symbol, fill.price, fill.qty, self.state.equity, regime,
+                {
+                    "stop": round(sizing.stop, 8),
+                    "targets": [round(t["price"], 8) for t in targets],
+                    "risk_amount": round(sizing.risk_amount, 4),
+                    "leverage": round(sizing.leverage, 3),
+                },
+            )
+        )
+        self._alert(
+            "trade",
+            f"دخول {'شراء' if side == 'long' else 'بيع'} {self.symbol}",
+            format_trade(side, self.symbol, fill.price, fill.qty, str(row.get("reason") or ""), self.state.equity)
+            + f"\nstop: `{sizing.stop:,.4f}`",
+        )
+        return True
+
+    # -- one cycle --------------------------------------------------------- #
+
+    def step(self, *, now: datetime | pd.Timestamp | None = None, force: bool = False) -> Decision | None:
+        ts_now = pd.Timestamp(now or datetime.now(timezone.utc))
+        if ts_now.tzinfo is None:
+            ts_now = ts_now.tz_localize("UTC")
+
+        if is_halted(self.state_dir):
+            decision = Decision(ts_now.isoformat(), "halt", "kill switch active (state/HALT)",
+                                self.symbol, equity=self.state.equity)
+            self._log_decision(decision)
+            return decision
+
+        try:
+            frame = self.feed.history(self.symbol, self.config.timeframe, 600)
+        except Exception as exc:
+            decision = Decision(ts_now.isoformat(), "error", f"data unavailable: {exc}",
+                                self.symbol, equity=self.state.equity)
+            self._log_decision(decision)
+            self._alert("error", "تعذّر جلب البيانات", f"`{exc}`")
+            return decision
+
+        if len(frame) < self.config.engine.warmup_bars + 10:
+            return None
+
+        signals, regime_row = self._prepare(frame)
+        bar = signals.iloc[-1]
+        ts = signals.index[-1]
+        if not force and self.state.last_bar_ts == ts.isoformat():
+            return None
+
+        # ---- staleness guard: never trade on a dead feed ----------------- #
+        if isinstance(self.feed, CcxtFeed):
+            tf = timeframe_to_offset(self.config.timeframe)
+            age = (pd.Timestamp.now(tz="UTC").floor(tf) - ts) / tf
+            if age > int(self.config.live.max_bars_stale):
+                if "stale" not in self._warned:
+                    self._warned.add("stale")
+                    self._log_decision(
+                        Decision(ts.isoformat(), "error",
+                                 f"stale data: last closed bar is {int(age)} bars old",
+                                 self.symbol, equity=self.state.equity)
+                    )
+                    self._alert("warning", "بيانات قديمة", f"آخر شمعة مغلقة عمرها {int(age)} شمعة")
+                return None
+
+        # ---- breakers (mark to market) ---------------------------------- #
+        mtm = self.state.equity
+        if self.state.position:
+            pos = self.state.position
+            sign = 1 if pos["side"] == "long" else -1
+            mtm += (float(bar["close"]) - float(pos["entry"])) * float(pos["qty"]) * sign
+        for event in self.breakers.observe(ts, mtm):
+            self._log_decision(
+                Decision(ts.isoformat(), "breaker", event.reason, self.symbol,
+                         float(bar["close"]), equity=mtm, regime=str(regime_row["regime"]),
+                         details=event.to_dict())
+            )
+            self._alert("breaker", "دائرة أمان — إيقاف التداول", f"{event.reason}\nhalts until `{event.halt_until}`")
+            if self.state.position:
+                self._close(float(self.state.position["qty"]), float(bar["close"]), "breaker", final=True)
+
+        # ---- manage ------------------------------------------------------ #
+        closed = self._manage(bar, bar, ts)
+
+        # ---- enter ------------------------------------------------------- #
+        can_trade, why = self.breakers.can_trade(ts)
+        regime = str(regime_row["regime"])
+        if (
+            not closed
+            and self.state.position is None
+            and can_trade
+            and self.strategy.regime_ok(regime)
+            and self.breakers.trades_today(ts) < self.config.risk.max_daily_trades
+        ):
+            side = None
+            if bool(bar.get("sig_long")):
+                side = "long"
+            elif bool(bar.get("sig_short")) and self.config.engine.allow_short:
+                side = "short"
+            if side:
+                self._entry(bar, float(bar["close"]), side, regime, ts)
+        elif self.state.position is None and not can_trade:
+            if "breaker" not in self._warned:
+                self._warned.add("breaker")
+                self._log_decision(
+                    Decision(ts.isoformat(), "halt", why, self.symbol, float(bar["close"]),
+                             equity=mtm, regime=regime)
+                )
+
+        self.state.last_bar_ts = ts.isoformat()
+        self.save()
+        cycle = Decision(
+            ts.isoformat(),
+            "manage" if self.state.position else "idle",
+            "cycle",
+            self.symbol,
+            float(bar["close"]),
+            equity=round(mtm, 2),
+            regime=regime,
+            details={
+                "in_position": self.state.position is not None,
+                "available_to_trade": can_trade,
+                "trades_today": self.breakers.trades_today(ts),
+            },
+        )
+        # every cycle is journalled (audit trail), but only events are printed
+        self._log_decision(cycle, console=False)
+        return cycle
+
+    # -- loop -------------------------------------------------------------- #
+
+    def run(self, *, iterations: int | None = None, poll_seconds: int | None = None) -> dict[str, Any]:
+        poll = float(poll_seconds if poll_seconds is not None else self.config.live.poll_seconds)
+        executed = 0
+        started = time.time()
+        log.info(
+            "bot start: %s %s %s (%s) source=%s dry_run=%s",
+            self.symbol, self.config.timeframe, self.strategy.name,
+            "paper" if self.dry_run else "LIVE", type(self.feed).__name__, self.dry_run,
+        )
+        try:
+            while True:
+                decision = self.step()
+                if decision is not None:
+                    executed += 1
+                if iterations is not None and executed >= iterations:
+                    break
+                if self.feed.exhausted:
+                    break
+                if not self.feed.advance():
+                    break
+                if isinstance(self.feed, CcxtFeed):
+                    time.sleep(max(1.0, poll))
+        except KeyboardInterrupt:  # pragma: no cover - interactive
+            log.info("interrupted — state saved")
+        finally:
+            self.save()
+        return {
+            "cycles": executed,
+            "elapsed_s": round(time.time() - started, 2),
+            "state": self.state.summary(),
+            "breakers": self.breakers.summary(),
+            "decisions_logged": len(self.decisions),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# factory
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class BotBundle:
+    bot: TradingBot
+    executor: Executor
+    feed: Feed
+
+
+def build_bot(
+    config: Config,
+    strategy: Strategy,
+    *,
+    symbol: str,
+    source: str = "ccxt",
+    data_path: str | Path | None = None,
+    root: str | Path = ".",
+    dry_run: bool = True,
+    allow_live: bool = False,
+) -> BotBundle:
+    """Wire a feed + executor + bot from configuration."""
+    root = Path(root)
+    session = None
+    if source == "ccxt":
+        from .data import ExchangeSession
+
+        key, secret = config.exchange.credentials()
+        session = ExchangeSession(
+            exchange_id=config.exchange.id,
+            market_type=config.exchange.market_type,
+            api_key=key,
+            secret=secret,
+            sandbox=config.exchange.sandbox,
+        )
+        ds = DataSource(
+            source="ccxt",
+            cache_dir=root / config.data.cache_dir,
+            exchange=session,
+            synthetic_seed=config.data.synthetic_seed,
+            synthetic_bars=config.data.synthetic_bars,
+        )
+        feed: Feed = CcxtFeed(ds, poll_seconds=config.live.poll_seconds)
+    elif source == "csv":
+        from .data import read_csv
+
+        path = Path(data_path) if data_path else root / "data" / "replay.csv"
+        feed = ReplayFeed(read_csv(path), warmup=config.engine.warmup_bars + 20)
+    else:
+        from .data import generate_synthetic
+
+        df = generate_synthetic(
+            bars=max(config.data.synthetic_bars, config.engine.warmup_bars + 400),
+            timeframe=config.timeframe,
+            seed=config.data.synthetic_seed,
+            start_price=_price_for(symbol),
+        )
+        feed = ReplayFeed(df, warmup=config.engine.warmup_bars + 20)
+
+    if not dry_run and not allow_live:
+        raise RuntimeError("live trading requires allow_live=True (and an explicit CLI confirmation)")
+    if session is None and not dry_run:  # live without an exchange session is nonsense
+        raise RuntimeError("live trading requires the ccxt data source and API credentials")
+
+    if session is not None:
+        executor: Executor = CcxtExecutor(
+            config, session, dry_run=dry_run, state_dir=root / config.live.state_dir
+        )
+    else:
+        executor = PaperExecutor(config, root / config.live.state_dir / "paper-fills.jsonl")
+
+    bot = TradingBot(
+        config, strategy, feed, executor, symbol=symbol, root=root, dry_run=dry_run
+    )
+    return BotBundle(bot=bot, executor=executor, feed=feed)
+
+
+def _price_for(symbol: str) -> float:
+    from .data import _seed_price
+
+    return _seed_price(symbol)

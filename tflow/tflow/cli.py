@@ -1,0 +1,851 @@
+"""TFlow command line.
+
+Typical first session (no exchange, no keys, nothing to lose):
+
+    python -m tflow backtest --source synthetic --strategy breakout
+    python -m tflow validate --source synthetic --quick
+    python -m tflow paper --source synthetic --iterations 200
+    python -m tflow status
+
+Then, with real data and a trade-only API key:
+
+    python -m tflow fetch --symbol BTC/USDT --timeframe 1h --bars 5000
+    python -m tflow backtest --source csv --csv data/BTCUSDT_1h.csv
+    python -m tflow paper --source ccxt --symbol BTC/USDT
+    python -m tflow live  --symbol BTC/USDT --i-understand-live-trading
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import pandas as pd
+
+from . import __version__
+from .backtest.engine import run_backtest
+from .backtest.metrics import scorecard
+from .backtest.validation import (
+    PARAM_GRIDS,
+    optimize,
+    validate,
+    walk_forward,
+)
+from .broker import BotState
+from .config import Config, ConfigError, load_config
+from .data import (
+    DataError,
+    DataSource,
+    ExchangeSession,
+    generate_synthetic,
+    prepare_multi_timeframe,
+    read_csv,
+    write_csv,
+)
+from .journal import Journal, JournalEntry, checklist_markdown
+from .live import build_bot
+from .report import write_report
+from .risk import CircuitBreakers, halt, is_halted, resume
+from .strategies import available, get_strategy
+
+log = logging.getLogger("tflow")
+
+ROOT = Path(".").resolve()
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+
+def _setup_logging(verbose: bool, quiet: bool = False) -> None:
+    level = logging.DEBUG if verbose else (logging.WARNING if quiet else logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+def _load_dotenv() -> None:
+    try:
+        from dotenv import load_dotenv  # noqa: PLC0415 - optional
+
+        load_dotenv(override=False)
+    except ImportError:
+        pass
+
+
+def _config(args: argparse.Namespace) -> Config:
+    cfg = load_config(args.config) if args.config else Config.load()
+    overrides: dict[str, Any] = {}
+    if getattr(args, "symbol", None):
+        overrides["symbols"] = [args.symbol]
+    if getattr(args, "timeframe", None):
+        overrides["timeframe"] = args.timeframe
+    if getattr(args, "higher_timeframe", None):
+        overrides["higher_timeframe"] = args.higher_timeframe
+    if overrides:
+        cfg = cfg.with_overrides(**overrides)
+    if getattr(args, "strategy", None):
+        cfg.strategy.name = args.strategy
+    return cfg
+
+
+def _data(
+    cfg: Config,
+    args: argparse.Namespace,
+    *,
+    symbol: str | None = None,
+    timeframe: str | None = None,
+    allow_synthetic_fallback: bool = True,
+) -> tuple[pd.DataFrame, str]:
+    """Return (bars, source_label). Never fabricates data silently in live paths."""
+    symbol = symbol or cfg.symbols[0]
+    timeframe = timeframe or cfg.timeframe
+    source = getattr(args, "source", "auto") or "auto"
+    bars = int(getattr(args, "bars", 0) or cfg.data.synthetic_bars)
+    seed = int(getattr(args, "seed", 0) or cfg.data.synthetic_seed)
+    scale = float(getattr(args, "data_scale", 1.0) or 1.0)
+    bars = max(int(bars * scale), 300)
+
+    def synthetic(reason: str = "") -> tuple[pd.DataFrame, str]:
+        if reason:
+            print(f"⚠️  {reason} — falling back to synthetic data (offline demo).", file=sys.stderr)
+        df = generate_synthetic(
+            bars=bars, timeframe=timeframe, seed=seed, start_price=_seed_price(symbol)
+        )
+        return df, "synthetic"
+
+    if source == "synthetic":
+        return synthetic()
+    if source == "csv":
+        path = getattr(args, "csv", None)
+        if not path:
+            raise DataError("--csv is required when --source csv")
+        return read_csv(path), f"csv:{path}"
+
+    session = ExchangeSession(
+        exchange_id=cfg.exchange.id,
+        market_type=cfg.exchange.market_type,
+        sandbox=cfg.exchange.sandbox,
+        **dict(zip(("api_key", "secret"), cfg.exchange.credentials())),
+    )
+    ds = DataSource(
+        source="ccxt",
+        cache_dir=Path(cfg.data.cache_dir),
+        exchange=session,
+        synthetic_seed=seed,
+        synthetic_bars=bars,
+    )
+    try:
+        df = ds.load(symbol, timeframe, bars=bars, refresh=bool(getattr(args, "refresh", False)))
+        label = f"ccxt:{cfg.exchange.id}"
+        if len(df) < 250 and allow_synthetic_fallback:
+            return synthetic(f"only {len(df)} candles available")
+        return df, label
+    except Exception as exc:
+        if allow_synthetic_fallback and source == "auto":
+            return synthetic(f"exchange unavailable ({str(exc).splitlines()[0][:90]})")
+        raise
+
+
+def _seed_price(symbol: str) -> float:
+    from .data import _seed_price as sp
+
+    return sp(symbol)
+
+
+def _prepared(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    return prepare_multi_timeframe(
+        df,
+        higher_timeframe=cfg.higher_timeframe,
+        fast=int(cfg.strategy.params["trend_ema_fast"]),
+        slow=int(cfg.strategy.params["trend_ema_slow"]),
+    )
+
+
+def _monthly_table(equity: pd.Series) -> str:
+    if equity.empty:
+        return "<p>—</p>"
+    monthly = equity.resample("ME").last()
+    rets = monthly.pct_change().dropna() * 100.0
+    if rets.empty:
+        return "<p>—</p>"
+    rows = "".join(
+        f"<tr><td>{idx.strftime('%Y-%m')}</td>"
+        f"<td class='num' style='color:{'#15803d' if v >= 0 else '#b91c1c'}'>{v:+.2f}%</td></tr>"
+        for idx, v in rets.items()
+    )
+    return f"<table class='kv'><thead><tr><th>الشهر</th><th>العائد</th></tr></thead><tbody>{rows}</tbody></table>"
+
+
+def _validation_sections(report: dict[str, Any]) -> list[tuple[str, str]]:
+    sections: list[tuple[str, str]] = []
+    oos = report.get("out_of_sample", {})
+    if oos:
+        sections.append(
+            (
+                "الاختبار خارج العينة",
+                "<p>تم تحسين المعاملات على الجزء الأول ثم اختبارها على الجزء المحجوز.</p>"
+                + _kv_html(
+                    {
+                        "عائد داخل العينة": f"{oos.get('in_sample', {}).get('total_return_pct')}%",
+                        "عائد خارج العينة": f"{oos.get('out_of_sample', {}).get('total_return_pct')}%",
+                        "شارب OOS": oos.get("out_of_sample", {}).get("sharpe"),
+                        "صفقات OOS": oos.get("out_of_sample", {}).get("num_trades"),
+                        "الحكم": oos.get("degradation", {}).get("verdict"),
+                        "أفضل المعاملات": json.dumps(oos.get("best_params", {}), ensure_ascii=False),
+                    }
+                ),
+            )
+        )
+    wf = report.get("walk_forward", {})
+    if wf:
+        agg = wf.get("aggregate", {})
+        sections.append(
+            (
+                "اختبار المشي للأمام",
+                _kv_html(
+                    {
+                        "عائد مجمّع": f"{agg.get('total_return_pct')}%",
+                        "شارب مجمّع": agg.get("sharpe"),
+                        "نوافذ موجبة": wf.get("oos_positive_window_share"),
+                        "متين": "نعم" if wf.get("robust") else "لا",
+                    }
+                ),
+            )
+        )
+    perm = report.get("permutation", {})
+    if perm:
+        sections.append(
+            (
+                "اختبار التبادل (Permutation)",
+                _kv_html(
+                    {
+                        "النتيجة الفعلية": f"{perm.get('actual')}%",
+                        "متوسط الأسواق العشوائية": f"{perm.get('null_mean')}%",
+                        "قيمة p": perm.get("p_value"),
+                        "دال إحصائياً": "نعم" if perm.get("significant") else "لا",
+                        "التفسير": perm.get("interpretation"),
+                    }
+                ),
+            )
+        )
+    mc = report.get("monte_carlo", {})
+    if mc and "error" not in mc:
+        sections.append(
+            (
+                "محاكاة مونت كارلو",
+                _kv_html(
+                    {
+                        "العائد المتوقع": f"{mc.get('expected_return_pct')}%",
+                        "السيناريو السيئ (5%)": f"{mc.get('return_p05_pct')}%",
+                        "احتمال الخسارة": f"{mc.get('prob_loss_pct')}%",
+                        "تراجع 95%": f"{mc.get('dd_p95_pct')}%",
+                        "أسوأ تراجع": f"{mc.get('dd_worst_pct')}%",
+                    }
+                ),
+            )
+        )
+    checks = report.get("checks", {})
+    if checks:
+        rows = "".join(
+            f"<tr class='{'ok' if v else 'bad'}'><td>{k}</td><td>{'✓' if v else '✗'}</td></tr>"
+            for k, v in checks.items()
+        )
+        sections.append(
+            (
+                "بوابات الإنتاج",
+                f"<table class='kv'><tbody>{rows}</tbody></table>"
+                f"<p><strong>{report.get('verdict')}</strong> — {report.get('passed')}/{report.get('total')}</p>",
+            )
+        )
+    return sections
+
+
+def _kv_html(data: dict[str, Any]) -> str:
+    from html import escape
+
+    rows = "".join(
+        f"<tr><td>{escape(str(k))}</td><td class='num'>{escape(str(v))}</td></tr>" for k, v in data.items()
+    )
+    return f"<table class='kv'><tbody>{rows}</tbody></table>"
+
+
+def _print_table(rows: list[dict[str, Any]], columns: Sequence[str]) -> None:
+    if not rows:
+        print("(no rows)")
+        return
+    widths = {c: max(len(c), max(len(_cell(r.get(c))) for r in rows)) for c in columns}
+    header = "  ".join(c.ljust(widths[c]) for c in columns)
+    print(header)
+    print("  ".join("-" * widths[c] for c in columns))
+    for r in rows:
+        print("  ".join(_cell(r.get(c)).ljust(widths[c]) for c in columns))
+
+
+def _cell(value: Any) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:,.2f}"
+    return str(value)
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+
+
+def cmd_strategies(args: argparse.Namespace) -> int:
+    rows = []
+    for name in available():
+        strategy = get_strategy(name)
+        rows.append(
+            {
+                "name": name,
+                "regimes": ",".join(strategy.allowed_regimes) or "any",
+                "description": strategy.description,
+            }
+        )
+    _print_table(rows, ["name", "regimes", "description"])
+    return 0
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    symbol = args.symbol or cfg.symbols[0]
+    timeframe = args.timeframe or cfg.timeframe
+    if args.source == "synthetic":
+        df = generate_synthetic(bars=args.bars, timeframe=timeframe, seed=args.seed, start_price=_seed_price(symbol))
+        label = "synthetic"
+    else:
+        session = ExchangeSession(
+            exchange_id=cfg.exchange.id,
+            market_type=cfg.exchange.market_type,
+            sandbox=cfg.exchange.sandbox,
+            **dict(zip(("api_key", "secret"), cfg.exchange.credentials())),
+        )
+        df = session.fetch_ohlcv_range(symbol, timeframe, bars=args.bars)
+        label = cfg.exchange.id
+    out = Path(args.out or f"data/{symbol.replace('/', '').replace(':', '_')}_{timeframe}.csv")
+    write_csv(df, out)
+    print(f"✅ {len(df):,} candles ({label}) → {out}")
+    print(f"   {df.index[0]}  →  {df.index[-1]}")
+    return 0
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    symbol = args.symbol or cfg.symbols[0]
+    df, label = _data(cfg, args, symbol=symbol)
+    df = _prepared(df, cfg)
+
+    strategies = [args.strategy] if args.strategy else available()
+    results = []
+    for name in strategies:
+        strategy = get_strategy(name, cfg.strategy.params)
+        try:
+            res = run_backtest(cfg, df, strategy, symbol=symbol)
+        except Exception as exc:
+            print(f"✗ {name}: {exc}", file=sys.stderr)
+            continue
+        results.append(res)
+        m = res.metrics
+        sc = scorecard(m)
+        print(
+            f"\n=== {name} ==="
+            f"\n  عائد: {m['total_return_pct']:+.2f}%   تراجع: -{m['max_drawdown_pct']:.2f}%"
+            f"   شارب: {m['sharpe']:.2f}   صفقات: {m['num_trades']}"
+            f"   فوز: {m['win_rate_pct']:.1f}%   PF: {m['profit_factor']}"
+            f"\n  شراء واحتفاظ: {m['buy_hold_return_pct']:+.2f}%   ألفا: {m['alpha_vs_buy_hold_pct']:+.2f}%"
+            f"   بطاقة التقييم: {sc['passed']}/{sc['total']}"
+        )
+        if args.verbose:
+            for check in sc["checks"]:
+                print(f"    {'✓' if check['passed'] else '✗'} {check['label']} = {check['actual']}")
+
+    if not results:
+        print("no strategy ran successfully", file=sys.stderr)
+        return 1
+
+    best = max(results, key=lambda r: (r.metrics.get("sharpe") or -99))
+    out_dir = Path(args.out or f"reports/backtest-{best.strategy}-{symbol.replace('/', '')}")
+    sections = [
+        ("جدول شهري", _monthly_table(best.equity)),
+        (
+            "إعدادات التنفيذ",
+            _kv_html(
+                {
+                    "البيانات": label,
+                    "الشموع": f"{len(df):,}",
+                    "الفترة": f"{df.index[0]:%Y-%m-%d} → {df.index[-1]:%Y-%m-%d}",
+                    "الإطار الزمني": cfg.timeframe,
+                    "الرسوم لكل جانب": f"{cfg.costs.fee_pct:.4%}",
+                    "الانزلاق": f"{cfg.costs.slippage_pct:.4%}",
+                    "المخاطرة/صفقة": f"{cfg.risk.risk_per_trade:.2%}",
+                    "دائرة أمان يومية": f"{cfg.circuit_breakers.daily:.0%}",
+                }
+            ),
+        ),
+    ]
+    if best.events:
+        events = [e for e in best.events if e["event"] == "circuit_breaker"]
+        if events:
+            sections.append(
+                (
+                    "دوائر الأمان التي انطلقت",
+                    _kv_html({e["ts"][:16]: f"{e['level']} {e['drawdown']:.2%}" for e in events}),
+                )
+            )
+    paths = write_report(
+        out_dir,
+        title=f"اختبار رجعي — {best.strategy}",
+        subtitle=f"{symbol} · {cfg.timeframe} · {label} · {len(df):,} شمعة",
+        metrics=best.metrics,
+        equity=best.equity,
+        benchmark=best.benchmark,
+        trades=best.trades,
+        events=best.events,
+        sections=sections,
+        summary={"strategy": best.strategy, "symbol": symbol, "source": label, "params": best.params},
+    )
+    print(f"\n📄 التقرير: {paths['html']}")
+    print(f"   JSON:    {paths['summary']}")
+    if label == "synthetic":
+        print("⚠️  هذه بيانات اصطناعية للعرض فقط — لا تستنتج منها أي توقّع حقيقي.")
+
+    if args.journal:
+        Journal(Path(args.journal_dir)).add(
+            JournalEntry(
+                strategy=best.strategy,
+                symbol=symbol,
+                timeframe=cfg.timeframe,
+                stage="backtest",
+                params=best.params,
+                metrics=best.metrics,
+                verdict=scorecard(best.metrics)["verdict"],
+                notes=f"source={label}",
+                source=label,
+                artifacts=[str(p) for p in paths.values()],
+            )
+        )
+    return 0
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    symbol = args.symbol or cfg.symbols[0]
+    df, label = _data(cfg, args, symbol=symbol)
+    opt = optimize(cfg, _prepared(df, cfg), cfg.strategy.name, max_combos=args.max_combos,
+                   objective=args.objective, symbol=symbol)
+    rows = []
+    for c in sorted(opt.candidates, key=lambda c: -c.score)[:15]:
+        rows.append(
+            {
+                "score": round(c.score, 3) if np.isfinite(c.score) else None,
+                "return%": c.metrics.get("total_return_pct"),
+                "sharpe": c.metrics.get("sharpe"),
+                "dd%": c.metrics.get("max_drawdown_pct"),
+                "trades": c.metrics.get("num_trades"),
+                **{k: c.params[k] for k in (PARAM_GRIDS.get(cfg.strategy.name) or {})},
+            }
+        )
+    _print_table(rows, list(rows[0].keys()) if rows else ["score"])
+    out = Path(args.out or f"reports/optimize-{cfg.strategy.name}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(opt.to_dict(), indent=2, default=str), encoding="utf-8")
+    print(f"\n💾 {out}")
+    print("⚠️  أفضل نتيجة على مجموعة معاملات كبيرة = إفراط في التخصيص. تحقّق دائماً بـ `tflow validate`.")
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    symbol = args.symbol or cfg.symbols[0]
+    df, label = _data(cfg, args, symbol=symbol)
+    df = _prepared(df, cfg)
+    report = validate(cfg, df, cfg.strategy.name, symbol=symbol, quick=args.quick)
+    tuned = {k: v for k, v in (report.get("best_params") or {}).items() if k in (PARAM_GRIDS.get(cfg.strategy.name) or {})}
+    print(json.dumps({"strategy": report["strategy"], "verdict": report["verdict"],
+                      "passed": f"{report['passed']}/{report['total']}", "tuned_params": tuned},
+                     indent=2, ensure_ascii=False))
+    print(f"\nالبوابات: {report['passed']}/{report['total']}  →  {report['verdict']}")
+    for name, ok in report["checks"].items():
+        print(f"  {'✓' if ok else '✗'} {name}")
+
+    out_dir = Path(args.out or f"reports/validate-{cfg.strategy.name}-{symbol.replace('/', '')}")
+    oos = report["out_of_sample"]
+    oos_result = oos.get("oos_result")
+    metrics = oos_result.metrics if oos_result is not None else {}
+    paths = write_report(
+        out_dir,
+        title=f"تحقق من المتانة — {cfg.strategy.name}",
+        subtitle=f"{symbol} · {cfg.timeframe} · {label} · {len(df):,} شمعة",
+        metrics=metrics,
+        equity=oos_result.equity if oos_result is not None else pd.Series(dtype=float),
+        benchmark=oos_result.benchmark if oos_result is not None else None,
+        trades=oos_result.trades if oos_result is not None else [],
+        sections=_validation_sections(report),
+        summary={"validation": {k: v for k, v in report.items() if k not in ("out_of_sample",)}},
+    )
+    (out_dir / "validation.json").write_text(
+        json.dumps(report, indent=2, default=str, ensure_ascii=False), encoding="utf-8"
+    )
+    print(f"📄 {paths['html']}")
+    if args.journal:
+        Journal(Path(args.journal_dir)).add(
+            JournalEntry(
+                strategy=cfg.strategy.name, symbol=symbol, timeframe=cfg.timeframe, stage="validate",
+                params=report.get("best_params", {}), metrics=metrics,
+                verdict=report["verdict"], notes=json.dumps(report["checks"]),
+                source=label, artifacts=[str(p) for p in paths.values()],
+            )
+        )
+    return 0 if report["verdict"] == "production-candidate" else 2
+
+
+def cmd_walkforward(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    symbol = args.symbol or cfg.symbols[0]
+    df, label = _data(cfg, args, symbol=symbol)
+    wf = walk_forward(cfg, _prepared(df, cfg), cfg.strategy.name, windows=args.windows,
+                      max_combos=args.max_combos, symbol=symbol)
+    rows = []
+    for w in wf["window_reports"]:
+        tm = w.get("test_metrics", {})
+        rows.append(
+            {
+                "window": w["window"],
+                "test_start": w["test_start"][:10],
+                "test_end": w["test_end"][:10],
+                "return%": tm.get("total_return_pct"),
+                "sharpe": tm.get("sharpe"),
+                "trades": tm.get("num_trades"),
+                "dd%": tm.get("max_drawdown_pct"),
+            }
+        )
+    _print_table(rows, ["window", "test_start", "test_end", "return%", "sharpe", "trades", "dd%"])
+    agg = wf["aggregate"]
+    print(f"\nالإجمالي: {agg['total_return_pct']:+.2f}% · شارب {agg['sharpe']:.2f} · "
+          f"نوافذ موجبة {wf['oos_positive_window_share']:.0%} · متين: {'نعم' if wf['robust'] else 'لا'}")
+    out = Path(args.out or f"reports/walkforward-{cfg.strategy.name}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = {k: v for k, v in wf.items() if k != "equity"}
+    out.write_text(json.dumps(payload, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
+    print(f"💾 {out}")
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    """Volume / regime scan (catalog steps 2–4)."""
+    cfg = _config(args)
+    symbols = args.symbols or cfg.symbols
+    rows = []
+    for symbol in symbols:
+        try:
+            df, label = _data(cfg, args, symbol=symbol, allow_synthetic_fallback=True)
+            prepared = _prepared(df, cfg)
+            strategy = get_strategy(cfg.strategy.name, cfg.strategy.params)
+            signals = strategy.prepare(prepared)
+            from .regime import detect, volatility_state
+
+            regimes = detect(prepared)
+            vol = volatility_state(prepared)
+            last = signals.iloc[-1]
+            quote_vol = float((df["close"] * df["volume"]).tail(24).mean())
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "price": round(float(df["close"].iloc[-1]), 4),
+                    "24b_quote_vol": round(quote_vol, 0),
+                    "regime": regimes["regime"].iloc[-1],
+                    "vol": vol["vol_state"].iloc[-1],
+                    "adx": round(float(signals["adx"].iloc[-1]), 1),
+                    "rsi": round(float(signals["rsi"].iloc[-1]), 1),
+                    "signal": "LONG" if last["sig_long"] else ("SHORT" if last["sig_short"] else "-"),
+                }
+            )
+        except Exception as exc:
+            rows.append({"symbol": symbol, "regime": f"error: {str(exc)[:40]}"})
+    _print_table(rows, ["symbol", "price", "24b_quote_vol", "regime", "vol", "adx", "rsi", "signal"])
+    return 0
+
+
+def cmd_paper(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    # default to offline replay so the first run needs no keys and no network
+    source = args.source if args.source in ("ccxt", "csv") else "synthetic"
+    symbol = args.symbol or cfg.symbols[0]
+    print(f"🧪 وضع ورقي — المصدر: {source} — الرمز: {symbol} — الاستراتيجية: {cfg.strategy.name}")
+    bundle = build_bot(
+        cfg,
+        get_strategy(cfg.strategy.name, cfg.strategy.params),
+        symbol=symbol,
+        source=source,
+        data_path=args.csv,
+        dry_run=True,
+    )
+    result = bundle.bot.run(iterations=args.iterations)
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    print(f"\n📝 السجلات: {Path(cfg.live.log_dir)}/decisions-*.jsonl")
+    return 0
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    symbol = args.symbol or cfg.symbols[0]
+    if is_halted(cfg.live.state_dir):
+        print("🛑 المفتاح القاتل مفعّل (state/HALT). نفّذ `tflow resume` أولاً.", file=sys.stderr)
+        return 1
+    if not args.i_understand_live_trading:
+        print(
+            "🛑 الأوامر الحقيقية تتطلب تأكيداً صريحاً:\n"
+            "    python -m tflow live --symbol BTC/USDT --i-understand-live-trading\n"
+            "وتأكد أولاً أن `dry_run: false` في الإعدادات وأن المفتاح بصلاحية تداول فقط.",
+            file=sys.stderr,
+        )
+        return 1
+    if cfg.live.dry_run:
+        print("ℹ️  live.dry_run=true — سيتم التداول ورقياً فقط. غيّر الإعدادات لتداول حقيقي.", file=sys.stderr)
+    bundle = build_bot(
+        cfg,
+        get_strategy(cfg.strategy.name, cfg.strategy.params),
+        symbol=symbol,
+        source="ccxt",
+        dry_run=cfg.live.dry_run,
+        allow_live=True,
+    )
+    result = bundle.bot.run(iterations=args.iterations)
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    state_dir = Path(cfg.live.state_dir)
+    breakers = CircuitBreakers(cfg.circuit_breakers, state_dir / "breakers.json")
+    summary: dict[str, Any] = {
+        "kill_switch": is_halted(state_dir),
+        "breakers": breakers.summary(),
+        "trading_now": breakers.can_trade(datetime.now(timezone.utc))[0] and not is_halted(state_dir),
+    }
+    states = []
+    for path in sorted(state_dir.glob("live-*.json")):
+        s = BotState.load(path)
+        states.append({"file": path.name, **s.summary()})
+    print(json.dumps({**summary, "bots": states}, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def cmd_halt(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    path = halt(cfg.live.state_dir, args.reason or "manual")
+    print(f"🛑 kill switch active: {path}")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    removed = resume(cfg.live.state_dir)
+    print("✅ kill switch cleared" if removed else "ℹ️  kill switch was not active")
+    return 0
+
+
+def cmd_reset_breaker(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    path = Path(cfg.live.state_dir) / "breakers.json"
+    breakers = CircuitBreakers(cfg.circuit_breakers, path)
+    breakers.reset(args.level)
+    print(f"✅ تم إعادة ضبط دائرة الأمان ({args.level}). الحالة: {breakers.summary()}")
+    return 0
+
+
+def cmd_checklist(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    out = Path(args.out or "reports/checklist.md")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(checklist_markdown(cfg), encoding="utf-8")
+    print(f"✅ {out}")
+    return 0
+
+
+def cmd_journal(args: argparse.Namespace) -> int:
+    journal = Journal(Path(args.journal_dir))
+    if args.export_csv:
+        path = journal.to_csv()
+        print(f"✅ {path}")
+    else:
+        entries = journal.entries()
+        print(f"{len(entries)} entries — {journal.markdown}")
+        for e in entries[-10:]:
+            print(f"  {e['ts'][:16]}  {e['strategy']:10s} {e['stage']:9s} {e.get('verdict') or '-'}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Environment + safety self-check before risking anything."""
+    cfg = _config(args)
+    checks: list[tuple[str, bool, str]] = []
+    checks.append(("python >= 3.10", sys.version_info >= (3, 10), sys.version.split()[0]))
+    try:
+        import ccxt  # noqa: F401,PLC0415
+
+        checks.append(("ccxt installed", True, ""))
+    except ImportError:
+        checks.append(("ccxt installed", False, "pip install 'tflow[exchange]'"))
+    key, secret = cfg.exchange.credentials()
+    checks.append(("API key present", bool(key and secret), cfg.exchange.api_key_env))
+    checks.append(("dry_run enabled", cfg.live.dry_run, f"live.dry_run={cfg.live.dry_run}"))
+    checks.append(("kill switch clear", not is_halted(cfg.live.state_dir), "state/HALT"))
+    checks.append(("risk per trade <= 1.5%", cfg.risk.risk_per_trade <= 0.015, f"{cfg.risk.risk_per_trade:.2%}"))
+    checks.append(
+        ("net open risk <= 5%",
+         cfg.risk.risk_per_trade * cfg.risk.max_open_positions <= 0.05,
+         f"{cfg.risk.risk_per_trade * cfg.risk.max_open_positions:.2%}")
+    )
+    checks.append(("hit BTC volume symbol", "BTC/USDT" in cfg.symbols or bool(cfg.symbols), ",".join(cfg.symbols)))
+    for name, ok, detail in checks:
+        print(f"  {'✓' if ok else '✗'} {name}" + (f"  ({detail})" if detail else ""))
+    hard_fail = [c for c in checks if not c[1] and c[0] in ("risk per trade <= 1.5%", "net open risk <= 5%")]
+    return 0 if not hard_fail else 1
+
+
+# --------------------------------------------------------------------------- #
+# parser
+# --------------------------------------------------------------------------- #
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tflow",
+        description="TFlow — بوت تداول آلي بلا عواطف: بحث → اختبار رجعي → تنفيذ",
+    )
+    parser.add_argument("--version", action="version", version=f"tflow {__version__}")
+    parser.add_argument("-v", "--verbose", action="store_true", help="تفاصيل أكثر")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p: argparse.ArgumentParser, *, data: bool = True) -> None:
+        p.add_argument("--config", help="مسار config.yaml")
+        p.add_argument("--strategy", help=f"الاستراتيجية ({', '.join(available())})")
+        p.add_argument("--symbol", help="مثال: BTC/USDT")
+        p.add_argument("--timeframe", help="1h / 4h / 15m ...")
+        p.add_argument("--higher-timeframe", dest="higher_timeframe", help="إطار التأكيد (4h)")
+        p.add_argument("--journal", action="store_true", help="سجّل التجربة في سجل البحث")
+        p.add_argument("--journal-dir", default="journal", help="مجلد سجل البحث")
+        if data:
+            p.add_argument("--source", choices=["auto", "ccxt", "csv", "synthetic"], default="auto")
+            p.add_argument("--csv", help="مسار ملف CSV (مع --source csv)")
+            p.add_argument("--bars", type=int, default=6000, help="عدد الشموع للبيانات الاصطناعية")
+            p.add_argument("--seed", type=int, default=42, help="بذرة البيانات الاصطناعية")
+            p.add_argument("--refresh", action="store_true", help="تجاهل الكاش وأعد التحميل")
+            p.add_argument("--out", help="مسار الإخراج")
+
+    p = sub.add_parser("strategies", help="اعرض الاستراتيجيات المتاحة")
+    p.set_defaults(func=cmd_strategies)
+
+    p = sub.add_parser("fetch", help="حمّل الشموع إلى CSV (أو ولّد بيانات اصطناعية)")
+    common(p)
+    p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("backtest", help="اختبار رجعي + تقرير HTML")
+    common(p)
+    p.set_defaults(func=cmd_backtest)
+
+    p = sub.add_parser("optimize", help="بحث شبكي للمعاملات (احذر الإفراط)")
+    common(p)
+    p.add_argument("--max-combos", dest="max_combos", type=int, default=24)
+    p.add_argument("--objective", default="sharpe", choices=["sharpe", "sortino", "calmar", "return", "profit_factor"])
+    p.set_defaults(func=cmd_optimize)
+
+    p = sub.add_parser("validate", help="حزمة مقاومة الإفراط: OOS + Walk-Forward + Permutation + Monte-Carlo")
+    common(p)
+    p.add_argument("--quick", action="store_true", help="نسخة سريعة (تشغيلات أقل)")
+    p.set_defaults(func=cmd_validate)
+
+    p = sub.add_parser("walkforward", help="اختبار المشي للأمام فقط")
+    common(p)
+    p.add_argument("--windows", type=int, default=4)
+    p.add_argument("--max-combos", dest="max_combos", type=int, default=12)
+    p.set_defaults(func=cmd_walkforward)
+
+    p = sub.add_parser("scan", help="مسح الأحجام وأنظمة السوق (بدون تنفيذ)")
+    common(p)
+    p.add_argument("--symbols", nargs="*", help="قائمة الرموز")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("paper", help="تشغيل ورقي (بدون أموال حقيقية)")
+    common(p)
+    p.add_argument("--iterations", type=int, default=300, help="عدد الشموع في وضع الإعادة")
+    p.set_defaults(func=cmd_paper)
+
+    p = sub.add_parser("live", help="تشغيل حقيقي (يتطلب تأكيداً صريحاً)")
+    common(p)
+    p.add_argument("--iterations", type=int, default=None)
+    p.add_argument("--i-understand-live-trading", dest="i_understand_live_trading", action="store_true")
+    p.set_defaults(func=cmd_live)
+
+    p = sub.add_parser("status", help="حالة البوتات ودوائر الأمان")
+    common(p, data=False)
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("halt", help="أوقف كل التداول فوراً (مفتاح قاتل)")
+    common(p, data=False)
+    p.add_argument("--reason", default="manual")
+    p.set_defaults(func=cmd_halt)
+
+    p = sub.add_parser("resume", help="أزل مفتاح الإيقاف")
+    common(p, data=False)
+    p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("reset-breaker", help="أعد ضبط دائرة أمان (بعد مراجعة يدوية)")
+    common(p, data=False)
+    p.add_argument("--level", default="all", choices=["all", "daily", "weekly", "monthly"])
+    p.set_defaults(func=cmd_reset_breaker)
+
+    p = sub.add_parser("checklist", help="اكتب قائمة التحقق قبل المال الحقيقي")
+    common(p, data=False)
+    p.add_argument("--out", default="reports/checklist.md")
+    p.set_defaults(func=cmd_checklist)
+
+    p = sub.add_parser("journal", help="سجل البحث (تصدير CSV لـ Notion)")
+    common(p, data=False)
+    p.add_argument("--export-csv", dest="export_csv", action="store_true")
+    p.set_defaults(func=cmd_journal)
+
+    p = sub.add_parser("doctor", help="فحص البيئة والأمان")
+    common(p, data=False)
+    p.set_defaults(func=cmd_doctor)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _load_dotenv()
+    _setup_logging(getattr(args, "verbose", False))
+    try:
+        return int(args.func(args))
+    except (ConfigError, DataError) as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+    except Exception as exc:  # pragma: no cover - top-level guard
+        if getattr(args, "verbose", False):
+            raise
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
