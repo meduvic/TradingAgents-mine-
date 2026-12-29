@@ -117,6 +117,23 @@ For a known kind of research it follows a skill:
 
 You can add your own agents and skills as Markdown files ([docs/usage.md](docs/usage.md)).
 
+## TFlow — automated trading bot (this fork)
+
+This branch adds [`tflow/`](tflow/README.md): a self-contained Python bot built from the
+Research → Backtest → Implement catalogue. It trades only what has survived fees, slippage,
+out-of-sample, walk-forward, permutation and Monte-Carlo checks — and it stays in paper mode
+until you explicitly say otherwise.
+
+```bash
+cd tflow && ./scripts/setup.sh
+python -m tflow backtest --source synthetic --strategy breakout   # HTML report, offline
+python -m tflow validate --source synthetic --quick               # anti-overfitting gates
+python -m tflow paper --source synthetic --iterations 400         # paper trading loop
+```
+
+See [tflow/README.md](tflow/README.md) for the catalogue-to-code map, and
+[tflow/docs/production-checklist.md](tflow/docs/production-checklist.md) before risking money.
+
 ## Documentation
 
 - [Install](docs/install.md): the installer, npm, release files and updates.
