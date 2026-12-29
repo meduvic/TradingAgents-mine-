@@ -8,6 +8,7 @@
       "!node_modules",
       "!coverage",
       "!dist-bin",
+      "!tflow",
       "!src/data/tauric/schema.generated.ts",
       "!src/data/tauric/applications.schema.generated.ts",
       "!src/data/tauric/openapi.json",
