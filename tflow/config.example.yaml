@@ -28,7 +28,7 @@ data:
   synthetic_seed: 42
 
 strategy:
-  name: breakout         # breakout | trend | meanrev
+  name: breakout         # breakout | trend | meanrev | funding
   params:                # عدّل قليلاً فقط — كل معامل إضافي = خطر إفراط
     donchian: 20
     range_lookback: 20
@@ -54,6 +54,17 @@ strategy:
     tp1_range_mult: 1.5        # الهدف الأول = 1.5× عرض النطاق
     tp2_range_mult: 3.0        # الهدف الثاني = 3× عرض النطاق
     time_exit_bars: 10         # خروج زمني بعد 10 شموع
+    # --- بوت التمويل (funding) ---------------------------------------------
+    # يُستخدم فقط عند name: funding؛ بقية البوتات تتجاهلها.
+    funding_lookback_days: 30    # نافذة حساب نسبة التمويل التاريخية
+    funding_low_pct: 0.10        # أدنى 10% من النافذة = بائعون مزدحمون
+    funding_high_pct: 0.90       # أعلى 10% (للجانب القصير إن فُعّل)
+    funding_z_entry: 1.0         # انحراف معياري أدنى للاعتبار «متطرفاً»
+    funding_exit_pct: 0.55       # الخروج عند عودة التمويل فوق الوسيط
+    funding_prints_per_day: 3    # 8 ساعات لكل طبعة
+    funding_shorts_enabled: 0    # البوت طويل فقط افتراضياً — البيانات لا تدعم الجانب القصير
+    # ملاحظة: بوت التمويل يتجاهل tp1/tp2 (لا هدف ثابت) ويستخدم وقف 3×ATR
+    # وخروجاً زمنياً 168 شمعة (7 أيام) — يعلنها في الاستراتيجية نفسها.
 
 risk:
   start_equity: 10000        # رأس المال الورقي/المرجعي

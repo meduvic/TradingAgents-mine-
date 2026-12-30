@@ -47,6 +47,11 @@ PARAM_GRIDS: dict[str, dict[str, list[Any]]] = {
         "rsi_oversold": [20, 25, 30],
         "atr_stop_mult": [1.5, 2.0],
     },
+    "funding": {
+        "funding_lookback_days": [14, 30, 60],
+        "funding_low_pct": [0.05, 0.10, 0.20],
+        "funding_z_entry": [0.75, 1.0, 1.5],
+    },
 }
 
 

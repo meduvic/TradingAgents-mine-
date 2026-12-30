@@ -106,6 +106,64 @@ def _drop_unclosed(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     return df
 
 
+def plan_targets(
+    price: float,
+    stop: float,
+    side: str,
+    strategy,
+    tp1_fraction: float,
+    width: float = 0.0,
+) -> list[dict]:
+    """Take-profit plan for a new position — the *same* rule the backtester uses.
+
+    A strategy may declare ``target_r`` (levels in R multiples; ``()`` = no fixed
+    target). Otherwise levels come from the signal's ``range_width`` and the
+    strategy parameters. Sharing this code is what stops paper/backtest drift:
+    a "validated" Sharpe means nothing if live takes profit somewhere else.
+    """
+    sgn = 1 if side == "long" else -1
+    targets: list[dict] = []
+    r_levels = getattr(strategy, "target_r", None)
+    r_unit = abs(price - stop)
+    if r_levels is not None:
+        if r_levels and r_unit > 0:
+            remaining = 1.0
+            for k, level in enumerate(r_levels):
+                share = (
+                    min(float(tp1_fraction), remaining)
+                    if k < len(r_levels) - 1
+                    else max(remaining, 0.0)
+                )
+                if share <= 0:
+                    continue
+                targets.append(
+                    {
+                        "price": price + sgn * float(level) * r_unit,
+                        "fraction": share,
+                        "label": f"tp{k + 1}",
+                        "filled": False,
+                    }
+                )
+                remaining -= share
+        return targets
+    if width > 0:
+        targets = [
+            {
+                "price": price + sgn * width * float(strategy.params["tp1_range_mult"]),
+                "fraction": float(tp1_fraction),
+                "label": "tp1",
+                "filled": False,
+            },
+            {
+                "price": price + sgn * width * float(strategy.params["tp2_range_mult"]),
+                "fraction": 1.0 - float(tp1_fraction),
+                "label": "tp2",
+                "filled": False,
+            },
+        ]
+    return targets
+
+
 # --------------------------------------------------------------------------- #
 # bot
 # --------------------------------------------------------------------------- #
@@ -303,7 +361,7 @@ class TradingBot:
         pos = self.state.position
         if pos and pos["qty"] > 1e-12:
             strat_exit = bool(row.get("exit_long" if side == "long" else "exit_short"))
-            timed_out = int(pos.get("bars_held", 0)) >= int(self.strategy.params["time_exit_bars"])
+            timed_out = int(pos.get("bars_held", 0)) >= int(self.strategy.exit_horizon())
             if strat_exit:
                 return self._close(float(pos["qty"]), c, "strategy", final=True)
             if timed_out:
@@ -338,24 +396,14 @@ class TradingBot:
             ref_price=price,
             reason=str(row.get("reason") or f"{self.strategy.name}-entry"),
         )
-        width = float(row.get("range_width", np.nan))
-        sgn = 1 if side == "long" else -1
-        targets = []
-        if np.isfinite(width) and width > 0:
-            targets = [
-                {
-                    "price": fill.price + sgn * width * float(self.strategy.params["tp1_range_mult"]),
-                    "fraction": float(self.config.risk.tp1_fraction),
-                    "label": "tp1",
-                    "filled": False,
-                },
-                {
-                    "price": fill.price + sgn * width * float(self.strategy.params["tp2_range_mult"]),
-                    "fraction": 1.0 - float(self.config.risk.tp1_fraction),
-                    "label": "tp2",
-                    "filled": False,
-                },
-            ]
+        targets = plan_targets(
+            price=fill.price,
+            stop=sizing.stop,
+            side=side,
+            strategy=self.strategy,
+            tp1_fraction=float(self.config.risk.tp1_fraction),
+            width=float(row.get("range_width", np.nan) or 0.0),
+        )
 
         self.state.equity -= fill.fee
         self.state.total_fees += fill.fee
