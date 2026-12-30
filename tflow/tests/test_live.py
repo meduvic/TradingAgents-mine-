@@ -151,3 +151,221 @@ def test_live_targets_mirror_the_backtest_geometry():
     range_levels = plan_targets(100.0, 98.0, "long", RangeTargets(), 0.5, width=4.0)
     assert range_levels[0]["price"] == pytest.approx(100.0 + 4.0 * 1.5)
     assert range_levels[1]["price"] == pytest.approx(100.0 + 4.0 * 3.0)
+
+
+# --------------------------------------------------------------------------- #
+# reconciliation + protective-stop watchdog (P0: never trade on a wrong belief)
+# --------------------------------------------------------------------------- #
+class FakeLiveExecutor:
+    """A live executor whose book we can lie to on purpose."""
+
+    dry_run = False
+
+    def __init__(self, positions=None, stop_status="open", fail_stop=False):
+        self.positions = dict(positions or {})
+        self.stop_status = stop_status
+        self.fail_stop = fail_stop
+        self.placed_stops: list[tuple[str, float]] = []
+        self.orders: list[dict] = []
+        self.fills = []
+
+    def market_order(self, symbol, side, qty, *, ref_price, reason="", reduce_only=False, client_id=None):
+        from tflow.broker import Fill
+
+        fill = Fill(
+            ts="2026-01-01T00:00:00+00:00",
+            symbol=symbol,
+            side=side,
+            qty=float(qty),
+            price=float(ref_price),
+            fee=0.0,
+            reason=reason,
+            client_order_id=client_id,
+            dry_run=False,
+        )
+        self.fills.append(fill)
+        signed = float(qty) if side == "buy" else -float(qty)
+        self.positions[symbol] = self.positions.get(symbol, 0.0) + (signed if not reduce_only else -signed)
+        return fill
+
+    def protective_stop(self, symbol, side, qty, stop_price, client_id=None):
+        if self.fail_stop:
+            raise RuntimeError("exchange rejected the stop")
+        self.placed_stops.append((symbol, float(stop_price)))
+        return f"stop-{len(self.placed_stops)}"
+
+    def fetch_positions(self):
+        return {k: v for k, v in self.positions.items() if abs(v) > 0}
+
+    def fetch_open_orders(self, symbol):
+        return []
+
+    def order_status(self, symbol, order_id):
+        return self.stop_status
+
+    def cancel_all(self, symbol):
+        return None
+
+
+def _live_bot(tmp_path, cfg, executor):
+    cfg.engine.warmup_bars = 60
+    df = generate_synthetic(bars=400, timeframe="1h", seed=5)
+    feed = ReplayFeed(df, warmup=80)
+    bot = TradingBot(
+        cfg,
+        get_strategy("breakout", cfg.strategy.params),
+        feed,
+        executor,
+        symbol="BTC/USDT",
+        root=tmp_path,
+        dry_run=False,
+    )
+    return bot
+
+
+def test_reconcile_halts_on_a_position_the_bot_never_opened(tmp_path, cfg):
+    executor = FakeLiveExecutor(positions={"BTC/USDT": 0.5})
+    bot = _live_bot(tmp_path, cfg, executor)
+
+    result = bot.reconcile()
+
+    assert result["verdict"] == "halt"
+    assert (tmp_path / "state" / "HALT").exists()  # the kill switch is the point
+    actions = [d.action for d in bot.decisions]
+    assert "halt" in actions
+
+
+def test_reconcile_clears_a_phantom_local_position(tmp_path, cfg):
+    executor = FakeLiveExecutor()
+    bot = _live_bot(tmp_path, cfg, executor)
+    bot.state.position = {"side": "long", "qty": 1.0, "entry": 100.0, "stop": 95.0}
+
+    result = bot.reconcile()
+
+    assert result["verdict"] == "clear-local"
+    assert bot.state.position is None
+    assert not (tmp_path / "state" / "HALT").exists()
+
+
+def test_reconcile_adopts_the_exchange_size(tmp_path, cfg):
+    executor = FakeLiveExecutor(positions={"BTC/USDT": 0.25})
+    bot = _live_bot(tmp_path, cfg, executor)
+    bot.state.position = {"side": "long", "qty": 1.0, "entry": 100.0, "stop": 95.0}
+
+    result = bot.reconcile()
+
+    assert result["verdict"] == "adopt"
+    assert bot.state.position["qty"] == pytest.approx(0.25)
+
+
+def test_reconcile_is_a_noop_when_both_sides_agree(tmp_path, cfg):
+    executor = FakeLiveExecutor(positions={"BTC/USDT": 1.0})
+    bot = _live_bot(tmp_path, cfg, executor)
+    bot.state.position = {"side": "long", "qty": 1.0, "entry": 100.0, "stop": 95.0}
+
+    assert bot.reconcile()["verdict"] == "ok"
+    assert bot.state.position["qty"] == pytest.approx(1.0)
+
+
+def test_watchdog_replaces_a_stop_that_vanished(tmp_path, cfg):
+    executor = FakeLiveExecutor(positions={"BTC/USDT": 1.0}, stop_status="canceled")
+    bot = _live_bot(tmp_path, cfg, executor)
+    bot.state.position = {
+        "side": "long",
+        "qty": 1.0,
+        "entry": 100.0,
+        "stop": 95.0,
+        "stop_order_id": "old-stop",
+        "bars_held": 0,
+        "realized": 0.0,
+    }
+    bot.state.equity = 10_000.0
+
+    bot._verify_stop(bot.state.position)
+
+    assert executor.placed_stops == [("BTC/USDT", 95.0)]
+    assert bot.state.position["stop_order_id"] == "stop-1"
+    assert any(d.action == "repair" for d in bot.decisions)
+
+
+def test_watchdog_leaves_a_healthy_stop_alone(tmp_path, cfg):
+    executor = FakeLiveExecutor(positions={"BTC/USDT": 1.0}, stop_status="open")
+    bot = _live_bot(tmp_path, cfg, executor)
+    bot.state.position = {"side": "long", "qty": 1.0, "entry": 100.0, "stop": 95.0, "stop_order_id": "s1"}
+
+    bot._verify_stop(bot.state.position)
+
+    assert executor.placed_stops == []
+    assert not any(d.action == "repair" for d in bot.decisions)
+
+
+def test_watchdog_flattens_when_it_cannot_re_place_the_stop(tmp_path, cfg):
+    executor = FakeLiveExecutor(positions={"BTC/USDT": 1.0}, stop_status="canceled", fail_stop=True)
+    bot = _live_bot(tmp_path, cfg, executor)
+    bot.state.position = {
+        "side": "long",
+        "qty": 1.0,
+        "entry": 100.0,
+        "stop": 95.0,
+        "stop_order_id": "old-stop",
+        "bars_held": 0,
+        "realized": 0.0,
+    }
+    bot.state.equity = 10_000.0
+
+    bot._verify_stop(bot.state.position)
+
+    assert bot.state.position is None  # unprotected position is not allowed to exist
+    assert any(f.reason == "no-protective-stop" for f in executor.fills)
+
+
+def test_dry_run_bot_skips_reconciliation(tmp_path, cfg):
+    bot, _, _ = make_bot(tmp_path, cfg)
+    assert bot.reconcile()["verdict"] == "ok"
+
+
+# --------------------------------------------------------------------------- #
+# shared portfolio budget (step 24: a portfolio, not several isolated bots)
+# --------------------------------------------------------------------------- #
+def test_bot_registers_itself_in_the_shared_portfolio(tmp_path, cfg):
+    bot, _, _ = make_bot(tmp_path, cfg)
+    bot.run(iterations=10)
+    payload = json.loads((tmp_path / cfg.portfolio.state_file).read_text())
+    assert bot.bot_id in payload["bots"]
+    assert payload["bots"][bot.bot_id]["equity"] > 0
+
+
+def test_entry_is_blocked_when_the_portfolio_budget_is_gone(tmp_path, cfg, monkeypatch):
+    bot, _, executor = make_bot(tmp_path, cfg)
+    # another bot has already committed the whole 5% budget
+    other = {
+        "bots": {
+            "other-bot": {
+                "equity": 10_000,
+                "open_risk": 500.0,
+                "in_position": True,
+                "updated_at": __import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc
+                ).isoformat(),
+            }
+        }
+    }
+    path = tmp_path / cfg.portfolio.state_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(other))
+
+    # force a signal so the only thing that can stop the trade is the budget
+    original = bot.strategy.prepare
+
+    def always_long(df):
+        out = original(df)
+        out["sig_long"] = True
+        return out
+
+    monkeypatch.setattr(bot.strategy, "prepare", always_long)
+    bot.run(iterations=3)
+
+    blocked = [d for d in bot.decisions if d.action == "blocked"]
+    assert blocked, "a new entry must be refused when the 5% ceiling is reached"
+    assert "budget" in blocked[0].reason
+    assert not [f for f in executor.fills if f.reason != "entry" or True] or bot.state.position is None

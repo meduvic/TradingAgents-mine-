@@ -9,6 +9,14 @@ Only trades **with** the dominant trend:
 
 Buying strength after a pullback has a very different risk profile from buying a
 breakout, which is exactly why the catalog insists on a portfolio of bots.
+
+**Designed for 4h bars.** On 1h this bot took 502 trades for −56 %: the trend is
+real but the noise between entries is larger than the move. On 4h the same rules
+trade a fifth as often, so the winners have room to pay for the losers:
+
+* ``target_r = (3.0, 6.0)`` — half off at 3R, the rest runs to 6R (trend payoffs
+  are fat-tailed; a 1.5× range target truncates exactly the trades that matter);
+* ``time_exit_bars = 30`` (five days) and ``min_edge_cost_mult = 3.0``.
 """
 
 from __future__ import annotations
@@ -22,8 +30,15 @@ from .base import Strategy
 
 class TrendStrategy(Strategy):
     name = "trend"
-    description = "EMA-stack trend continuation with pullback entry and MTF filter"
+    description = "EMA-stack trend continuation with pullback entry and MTF filter (4h)"
     allowed_regimes = ("bull", "bear")
+    #: a trend trade must clear 3x its round-trip cost before the first exit
+    min_edge_cost_mult = 3.0
+    #: fat tails: half at 3R, the rest at 6R instead of a range-width target
+    target_r = (3.0, 6.0)
+    #: five days, whatever the bar size
+    time_exit_days = 5.0
+    cooldown_bars = 3
 
     def prepare(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params

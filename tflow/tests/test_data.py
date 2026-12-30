@@ -158,3 +158,39 @@ def test_extra_columns_survive_normalisation(tmp_path):
     back = read_csv(path)
     assert "funding" in back.columns
     assert back["open_interest"].iloc[0] == pytest.approx(1_000_000.0)
+
+
+# --------------------------------------------------------------------------- #
+# timeframe inference (a CSV does not carry its own bar size)
+# --------------------------------------------------------------------------- #
+def test_infer_timeframe_matches_the_bar_spacing():
+    from tflow.data import infer_timeframe
+
+    idx = pd.date_range("2024-01-01", periods=50, freq="h", tz="UTC")
+    assert infer_timeframe(idx) == "1h"
+    assert infer_timeframe(pd.date_range("2024-01-01", periods=50, freq="4h", tz="UTC")) == "4h"
+    assert infer_timeframe(pd.date_range("2024-01-01", periods=50, freq="15min", tz="UTC")) == "15m"
+    assert infer_timeframe(pd.date_range("2024-01-01", periods=50, freq="D", tz="UTC")) == "1d"
+
+
+def test_infer_timeframe_is_none_when_it_cannot_tell():
+    from tflow.data import infer_timeframe
+
+    assert infer_timeframe(pd.DatetimeIndex([])) is None
+    assert infer_timeframe(pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC")) is None
+
+
+def test_resampling_a_1h_series_to_4h_is_ohlcv_correct():
+    df = generate_synthetic(bars=400, timeframe="1h", seed=9)
+    four = resample_ohlcv(df, "4h")
+    assert len(four) == pytest.approx(len(df) / 4, rel=0.05)
+    # check a bucket in the middle: edges may hold a partial bucket
+    start = four.index[3]
+    end = four.index[4]
+    bucket = df.loc[(df.index >= start) & (df.index < end)]
+    assert len(bucket) == 4
+    assert four["open"].loc[start] == pytest.approx(bucket["open"].iloc[0])
+    assert four["close"].loc[start] == pytest.approx(bucket["close"].iloc[-1])
+    assert four["high"].loc[start] == pytest.approx(bucket["high"].max())
+    assert four["low"].loc[start] == pytest.approx(bucket["low"].min())
+    assert four["volume"].loc[start] == pytest.approx(bucket["volume"].sum())

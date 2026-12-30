@@ -1,7 +1,7 @@
 # TFlow shortcuts. `make demo` needs no keys, no network, no money.
 PY ?= python3
 
-.PHONY: help install test lint demo backtest validate paper status doctor checklist serve data clean
+.PHONY: help install test lint demo backtest validate paper status portfolio doctor checklist serve data clean
 
 help:
 	@echo "make install    # venv + deps + config.yaml/.env"
@@ -14,6 +14,7 @@ help:
 	@echo "make serve      # read-only monitoring dashboard -> http://localhost:8787"
 	@echo "make data       # download real BTCUSDT + funding data (checksummed)"
 	@echo "make status     # bot state + circuit breakers"
+	@echo "make portfolio  # shared 5% risk budget across bots"
 	@echo "make doctor     # environment / safety self-check"
 	@echo "make checklist  # pre-live checklist -> reports/checklist.md"
 	@echo "make clean      # remove runtime artefacts"
@@ -42,6 +43,9 @@ paper:
 
 status:
 	$(PY) -m tflow status
+
+portfolio:
+	$(PY) -m tflow portfolio
 
 serve:
 	$(PY) -m tflow serve

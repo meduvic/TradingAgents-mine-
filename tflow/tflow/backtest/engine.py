@@ -167,6 +167,20 @@ def to_utc_timestamp(value: str | pd.Timestamp) -> pd.Timestamp:
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
+def _bars_per_day(index: pd.DatetimeIndex) -> float | None:
+    """How many bars of this frame fit in a day (24 for 1h, 6 for 4h …)."""
+    if index is None or len(index) < 3:
+        return None
+    deltas = pd.Series(index).diff().dropna()
+    if deltas.empty:
+        return None
+    mode = deltas.mode()
+    if mode.empty:
+        return None
+    seconds = float(mode.iloc[0].total_seconds())
+    return 86_400.0 / seconds if seconds > 0 else None
+
+
 class Backtester:
     def __init__(self, config: Config, strategy: Strategy, *, symbol: str = "SYNTH") -> None:
         self.config = config
@@ -238,6 +252,7 @@ class Backtester:
         sig_short_a = signals["sig_short"].fillna(False).to_numpy(dtype=bool).copy()
         exit_long_a = signals["exit_long"].fillna(False).to_numpy(dtype=bool)
         exit_short_a = signals["exit_short"].fillna(False).to_numpy(dtype=bool)
+        bars_per_day = _bars_per_day(index)
         width_a = (
             signals["range_width"].to_numpy(dtype=float)
             if "range_width" in signals
@@ -332,8 +347,6 @@ class Backtester:
             if not sizing.ok:
                 record("reject", ts, side=side, reason=sizing.reject_reason)
                 return
-            fee = sizing.notional * fees_pct
-            cash -= fee
             targets: list[Target] = []
             r_unit = abs(price - sizing.stop)
             r_levels = getattr(self.strategy, "target_r", None)
@@ -362,6 +375,26 @@ class Backtester:
                     Target(price + sgn * t1, float(cfg.risk.tp1_fraction), "tp1"),
                     Target(price + sgn * t2, 1.0 - float(cfg.risk.tp1_fraction), "tp2"),
                 ]
+            # ---- cost filter: a target that cannot pay the round trip is noise ---- #
+            min_edge = float(getattr(self.strategy, "min_edge_cost_mult", 0.0) or 0.0)
+            if min_edge > 0 and targets:
+                first_target = min(targets, key=lambda t: abs(t.price - price))
+                edge = abs(first_target.price - price)
+                round_trip = price * 2.0 * (fees_pct + slip)
+                if edge < min_edge * round_trip:
+                    record(
+                        "reject",
+                        ts,
+                        side=side,
+                        reason=(
+                            f"edge {edge / price:.4%} < {min_edge:g}x round-trip cost "
+                            f"{round_trip / price:.4%}"
+                        ),
+                    )
+                    return
+
+            fee = sizing.notional * fees_pct
+            cash -= fee
             reason = reason_a[sig_idx] or side
             pos = Position(
                 side=side,
@@ -371,7 +404,7 @@ class Backtester:
                 stop=sizing.stop,
                 initial_stop=sizing.stop,
                 targets=targets,
-                time_exit_bars=int(self.strategy.exit_horizon()),
+                time_exit_bars=int(self.strategy.exit_horizon(bars_per_day)),
                 reason=str(reason),
                 entry_ts=ts,
                 entry_fee=fee,

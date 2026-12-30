@@ -61,16 +61,30 @@ class Strategy(ABC):
     #: force-exit horizon in bars; ``None`` -> use params["time_exit_bars"].
     #: A carry/positioning thesis lives for days, a breakout for hours.
     time_exit_bars: ClassVar[int | None] = None
+    #: horizon in *days* — preferred over ``time_exit_bars`` because a 7-day
+    #: funding trade means 168 bars on 1h and 42 on 4h, not "168 bars" either way.
+    time_exit_days: ClassVar[float | None] = None
     #: take-profit levels in R multiples; when set they replace the range-based
     #: targets. ``None`` -> params["tp1_range_mult"] / ["tp2_range_mult"].
     target_r: ClassVar[tuple[float, ...] | None] = None
+    #: minimum distance to the first target, measured in round-trip costs.
+    #: Below it the trade is a donation to the exchange: 4.0 means "I only take
+    #: trades whose first target covers at least 4x fees+slippage".
+    min_edge_cost_mult: ClassVar[float] = 0.0
     #: bars to wait after a stop-out before taking a new signal (0 = immediate).
     #: Stops in a cascade come in clusters; re-entering every bar is how a bot
     #: bleeds. A cooldown is cheaper than a smarter entry.
     cooldown_bars: ClassVar[int] = 0
 
-    def exit_horizon(self) -> int:
-        """Bars after which the engine force-closes a position."""
+    def exit_horizon(self, bars_per_day: float | None = None) -> int:
+        """Bars after which the engine force-closes a position.
+
+        ``bars_per_day`` comes from the data (or the configured timeframe); when
+        the strategy declares ``time_exit_days`` the horizon follows the bar size
+        instead of silently meaning 28 days on a 4h chart.
+        """
+        if self.time_exit_days is not None and bars_per_day:
+            return max(1, int(round(float(self.time_exit_days) * float(bars_per_day))))
         if self.time_exit_bars is not None:
             return int(self.time_exit_bars)
         return int(self.params["time_exit_bars"])

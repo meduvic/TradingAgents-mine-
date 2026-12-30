@@ -17,6 +17,7 @@ Safety rails, in order of importance:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -36,6 +37,18 @@ class ExecutionError(RuntimeError):
     pass
 
 
+def client_order_id(kind: str, symbol: str, side: str, ts: str = "", salt: str = "") -> str:
+    """Deterministic client order id: the same intent always yields the same id.
+
+    Exchanges reject a duplicate id, which turns "did my retry place a second
+    order?" into a hard error instead of a silent double position. 20 hex chars
+    keeps it inside the 36-char limit every venue accepts.
+    """
+    digest = hashlib.sha256(f"{kind}|{symbol}|{side}|{ts}|{salt}".encode()).hexdigest()[:20]
+    clean_kind = "".join(ch for ch in kind.lower() if ch.isalnum())[:6] or "ord"
+    return f"tf{clean_kind}{digest}"
+
+
 @dataclass
 class Fill:
     ts: str
@@ -46,6 +59,7 @@ class Fill:
     fee: float
     reason: str
     order_id: str | None = None
+    client_order_id: str | None = None
     dry_run: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,6 +81,12 @@ class Executor(Protocol):
     ) -> Fill: ...
 
     def protective_stop(self, symbol: str, side: str, qty: float, stop_price: float) -> str | None: ...
+
+    def fetch_positions(self) -> dict[str, float]: ...
+
+    def fetch_open_orders(self, symbol: str) -> list[dict[str, Any]]: ...
+
+    def order_status(self, symbol: str, order_id: str) -> str | None: ...
 
 
 # --------------------------------------------------------------------------- #
@@ -97,6 +117,7 @@ class PaperExecutor:
         ref_price: float,
         reason: str = "",
         reduce_only: bool = False,
+        client_id: str | None = None,
     ) -> Fill:
         if qty <= 0:
             raise ExecutionError("quantity must be positive")
@@ -110,6 +131,7 @@ class PaperExecutor:
             price=price,
             fee=fee,
             reason=reason or ("reduce" if reduce_only else "entry"),
+            client_order_id=client_id,
             dry_run=True,
         )
         self.fills.append(fill)
@@ -123,6 +145,16 @@ class PaperExecutor:
 
     def cancel_all(self, symbol: str) -> None:
         """No resting orders exist in paper mode."""
+        return None
+
+    def fetch_positions(self) -> dict[str, float]:
+        """Paper trading has no exchange book: reconciliation is a no-op."""
+        return {}
+
+    def fetch_open_orders(self, symbol: str) -> list[dict[str, Any]]:
+        return []
+
+    def order_status(self, symbol: str, order_id: str) -> str | None:
         return None
 
     def _persist(self, fill: Fill) -> None:
@@ -202,11 +234,13 @@ class CcxtExecutor:
         ref_price: float,
         reason: str = "",
         reduce_only: bool = False,
+        client_id: str | None = None,
     ) -> Fill:
         self._assert_tradable(symbol, qty, ref_price)
         if self.dry_run:
             fill = self.paper.market_order(
-                symbol, side, qty, ref_price=ref_price, reason=reason, reduce_only=reduce_only
+                symbol, side, qty, ref_price=ref_price, reason=reason,
+                reduce_only=reduce_only, client_id=client_id,
             )
             log.info("DRY-RUN order %s %s %.6f @ ~%.6f (%s)", side, symbol, qty, ref_price, reason)
             return fill
@@ -216,6 +250,8 @@ class CcxtExecutor:
         if amount <= 0:
             raise ExecutionError("quantity rounds to zero at exchange precision")
         params: dict[str, Any] = {"reduceOnly": True} if reduce_only else {}
+        if client_id:
+            params[self._client_id_key()] = client_id
         try:
             order = client.create_order(symbol, "market", side, amount, None, params)
         except Exception as exc:
@@ -236,6 +272,7 @@ class CcxtExecutor:
             fee=fee,
             reason=reason,
             order_id=str(order.get("id")),
+            client_order_id=client_id,
             dry_run=False,
         )
         self.paper.fills.append(fill)
@@ -243,7 +280,18 @@ class CcxtExecutor:
         log.info("LIVE fill %s %s %.6f @ %.6f id=%s", side, symbol, amount, price, order.get("id"))
         return fill
 
-    def protective_stop(self, symbol: str, side: str, qty: float, stop_price: float) -> str | None:
+    def _client_id_key(self) -> str:
+        """ccxt param name for the client order id, by exchange family."""
+        ex = self.session.client.id
+        if ex.startswith("binance"):
+            return "newClientOrderId"
+        if ex in ("bybit", "okx", "kucoinfutures", "kucoin"):
+            return "clientOrderId" if ex != "okx" else "clOrdId"
+        return "clientOrderId"
+
+    def protective_stop(
+        self, symbol: str, side: str, qty: float, stop_price: float, client_id: str | None = None
+    ) -> str | None:
         """Place a STOP_MARKET (futures) / stop-loss (spot) order on the exchange."""
         if self.dry_run:
             log.info("DRY-RUN protective stop %s %s qty=%.6f @ %.6f", side, symbol, qty, stop_price)
@@ -256,6 +304,8 @@ class CcxtExecutor:
             ("stop", {"stopPrice": stop_price, "reduceOnly": True}),
             ("stop_loss", {"stopPrice": stop_price}),
         ]
+        if client_id:
+            attempts = [(t, {**p, self._client_id_key(): client_id}) for t, p in attempts]
         last_error: Exception | None = None
         for order_type, params in attempts:
             try:
@@ -274,6 +324,52 @@ class CcxtExecutor:
             self.session.client.cancel_all_orders(symbol)
         except Exception as exc:  # pragma: no cover - exchange specific
             log.warning("cancel_all_orders failed for %s: %s", symbol, exc)
+
+    # -- read-only book inspection (reconciliation + stop watchdog) ---------- #
+
+    def fetch_positions(self) -> dict[str, float]:
+        """Signed position size per symbol, straight from the exchange."""
+        if self.dry_run:
+            return {}
+        client = self.session.client
+        try:
+            positions = client.fetch_positions()
+        except Exception as exc:  # spot venues may not implement positions
+            log.debug("fetch_positions unavailable: %s", exc)
+            return {}
+        out: dict[str, float] = {}
+        for row in positions or []:
+            symbol = row.get("symbol")
+            if not symbol:
+                continue
+            contracts = row.get("contracts")
+            qty = float(contracts if contracts is not None else (row.get("contractSize") or 0) or 0)
+            if qty == 0:
+                continue
+            side = str(row.get("side") or "").lower()
+            out[symbol] = out.get(symbol, 0.0) + (-qty if side in ("short", "sell") else qty)
+        return out
+
+    def fetch_open_orders(self, symbol: str) -> list[dict[str, Any]]:
+        if self.dry_run:
+            return []
+        try:
+            return list(self.session.client.fetch_open_orders(symbol) or [])
+        except Exception as exc:
+            log.warning("fetch_open_orders failed for %s: %s", symbol, exc)
+            return []
+
+    def order_status(self, symbol: str, order_id: str) -> str | None:
+        """'open' / 'closed' / 'canceled' / 'expired' … or None if unknowable."""
+        if self.dry_run or not order_id:
+            return None
+        try:
+            order = self.session.client.fetch_order(order_id, symbol)
+        except Exception as exc:
+            log.warning("fetch_order %s failed: %s", order_id, exc)
+            return None
+        status = order.get("status")
+        return str(status).lower() if status else None
 
     def account_equity(self, quote: str = "USDT") -> float:
         """Free+used quote balance, best effort, read-only."""

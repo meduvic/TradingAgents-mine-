@@ -9,6 +9,16 @@ Trades *only* in ``chop`` regimes, against short-term extremes:
 
 This is the natural complement to the breakout bot: when the market is ranging,
 breakouts fail and reversion works; when it trends, this bot stands down.
+
+**Designed for 4h bars.** At 1h this bot traded 810 times in five years and lost
+91 % of the account almost entirely to fees (0.11 % per round trip × 810). The
+fix is not a cleverer indicator, it is fewer, bigger trades:
+
+* ``min_edge_cost_mult = 4.0`` — the first target must cover at least 4× the
+  round-trip cost, otherwise the trade is a donation to the exchange;
+* ``target_r = ()`` — the mean *is* the target; a fixed take-profit at a faraway
+  range width never fired anyway;
+* ``time_exit_bars = 12`` (two days on 4h) and a 3-bar cooldown after a stop.
 """
 
 from __future__ import annotations
@@ -22,8 +32,16 @@ from .base import Strategy
 
 class MeanReversionStrategy(Strategy):
     name = "meanrev"
-    description = "Bollinger + RSI reversion inside chop regimes, exit at the mean"
+    description = "Bollinger + RSI reversion inside chop regimes, exit at the mean (4h)"
     allowed_regimes = ("chop",)
+    #: refuse trades whose first target cannot pay 4x fees+slippage
+    min_edge_cost_mult = 4.0
+    #: the exit is the mean, not an arbitrary R level
+    target_r: tuple[float, ...] = ()
+    #: two days, whatever the bar size
+    time_exit_days = 2.0
+    #: do not re-enter the same range immediately after a stop-out
+    cooldown_bars = 3
 
     def prepare(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params

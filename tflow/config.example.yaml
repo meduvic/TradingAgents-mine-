@@ -11,7 +11,7 @@ symbols:
   - BTC/USDT
   - ETH/USDT
 
-timeframe: 1h            # إطار الدخول
+timeframe: 4h            # إطار الدخول (بيانات BTC2017-2026 تقول 4h أفضل من 1h)
 higher_timeframe: 4h     # إطار تأكيد الاتجاه (خطوة 15)
 
 exchange:
@@ -104,6 +104,15 @@ live:
   dry_run: true              # ⚠️ لا تجعلها false قبل 30 يوم ورقي ناجح
   data_source: ccxt
   max_bars_stale: 2
+  stop_check_bars: 12        # كل 12 شمعة: أعد التحقق من أن أمر الوقف ما زال على المنصة
+
+# ميزانية المخاطرة المشتركة بين كل البوتات على نفس الحساب (خطوة 24)
+portfolio:
+  enabled: true
+  max_total_risk: 0.05       # سقف المخاطرة المفتوحة = 5% من رأس المال الإجمالي
+  state_file: state/portfolio.json
+  stale_after_s: 900         # بوت لم يرسل نبضة خلال 15 دقيقة لا يستهلك الميزانية
+  max_bots: 6
 
 alerts:
   enabled: true
