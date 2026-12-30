@@ -807,6 +807,84 @@ def cmd_notify(args: argparse.Namespace) -> int:
     return 0 if ok else 2
 
 
+def _ladder(cfg, args):
+    """Build the ladder for the configured bot (one bot = strategy + symbol + tf)."""
+    from .scaling import ScalingLadder
+
+    symbol = args.symbol or cfg.symbols[0]
+    slug = symbol.replace("/", "").replace(":", "_").lower()
+    bot_id = f"{slug}-{cfg.timeframe}-{cfg.strategy.name}"
+    paths = cfg.live.paths(Path.cwd())
+    return ScalingLadder(
+        cfg.scaling,
+        bot_id,
+        root=Path.cwd(),
+        strategy=cfg.strategy.name,
+        symbol=symbol,
+        state_path=paths["state"] / f"live-{slug}-{cfg.timeframe}.json",
+        reports_dir=cfg.scaling.reports_dir,
+    )
+
+
+def cmd_scale(args: argparse.Namespace) -> int:
+    """The promotion ladder of catalog step 26, as state instead of memory."""
+    from .scaling import ScalingError
+
+    cfg = _config(args)
+    ladder = _ladder(cfg, args)
+    try:
+        if args.action == "init":
+            ladder.init(args.stage or "research", note=args.note or "")
+            status = ladder.status()
+        elif args.action == "promote":
+            status = ladder.promote(args.note or "", confirm=args.confirm_live, return_pct=args.return_pct)
+        elif args.action == "demote":
+            status = ladder.demote(args.reason or args.note or "", to=args.stage or "research")
+        else:
+            status = ladder.status(override_return=args.return_pct)
+    except ScalingError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+
+    if args.json:
+        print(json.dumps(status, indent=2, ensure_ascii=False, default=str))
+        return 0
+
+    if not status["managed"]:
+        print(f"\n=== سلّم التوسّع — {status['bot']} ===")
+        print("  الحالة: غير مُدار (المضاعف 1.0، لا قيود)")
+        print(f"  البوابات: {status['gates']['passed']}/{status['gates']['total'] or 5} — {status['gates']['source']}")
+        print("  ابدأ التقييد:  python -m tflow scale init")
+        return 0
+
+    print(f"\n=== سلّم التوسّع — {status['bot']} ===")
+    print(f"  المرحلة: {status['stage']}  ({status['label']} · {status.get('capital','')})")
+    print(f"  المضاعف: ×{status['multiplier']:.4f} من المخاطرة لكل صفقة")
+    print(f"  المدة: {status['days_in_stage']:.1f} يوم" + (f" / {status['days_required']} مطلوبة" if status['days_required'] else ""))
+    if status.get("stage_return_pct") is not None:
+        print(f"  عائد المرحلة: {status['stage_return_pct']:.2f}%")
+    gates = status["gates"]
+    print(f"  البوابات: {gates['passed']}/{gates['total'] or 5} — {gates['verdict']}")
+    if status["next"]:
+        print(f"  التالي: {status['next']}  ({status['next_label']})")
+        for blocker in status["blockers"]:
+            print(f"    ✗ {blocker}")
+        if not status["blockers"]:
+            print("    ✓ جاهز للترقية:  python -m tflow scale promote --note \"...\"")
+    else:
+        print("  التالي: أعلى السلّم — 30 يوماً أخرى ثم promote لتصعيد ×1.25")
+        for blocker in status["blockers"]:
+            print(f"    ✗ {blocker}")
+    if status["history"]:
+        print("  آخر الأحداث:")
+        for row in status["history"][-4:]:
+            print(f"    · {row.get('at','')[:10]}  {row.get('action')} → {row.get('stage') or row.get('to')}"
+                  f"{'  ' + str(row.get('note')) if row.get('note') else ''}")
+    return 0
+
+
 def cmd_portfolio(args: argparse.Namespace) -> int:
     """Shared risk budget across every bot on this account (catalog step 24)."""
     from .portfolio import PortfolioConfig, PortfolioGuard
@@ -956,6 +1034,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     )
     checks.append(("hit BTC volume symbol", "BTC/USDT" in cfg.symbols or bool(cfg.symbols), ",".join(cfg.symbols)))
 
+    try:
+        ladder = _ladder(cfg, args).status()
+    except Exception as exc:  # a broken ladder file must not hide the other checks
+        ladder = {}
+        warnings.append(("scaling ladder", f"unreadable: {exc}"))
+    if ladder:
+        if ladder.get("managed"):
+            checks.append(
+                (
+                    f"ladder stage '{ladder['stage']}'",
+                    bool(ladder["multiplier"]) or bool(cfg.live.dry_run),
+                    f"×{ladder['multiplier']:.3f} · {ladder['days_in_stage']:.0f} days · "
+                    f"gates {ladder['gates']['passed']}/{ladder['gates']['total'] or 5}",
+                )
+            )
+            if not ladder["multiplier"] and not cfg.live.dry_run:
+                warnings.append(
+                    ("scaling ladder", f"المرحلة '{ladder['stage']}' تمنع أي رأس مال حقيقي — لن تُنفَّذ صفقات")
+                )
+        else:
+            warnings.append(
+                ("scaling ladder", "غير مُدار: `tflow scale init` يقيّد البوت بسلّم التوسّع (خطوة 26)")
+            )
+
     # ---- clock + key permissions: only the venue (or the OS) can answer ---- #
     client = None
     if key and secret and not getattr(args, "offline", False):
@@ -1102,6 +1204,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--body", help="نص التنبيه")
     p.add_argument("--heartbeat", action="store_true", help="أرسل ملخص الحالة بدل نص حر")
     p.set_defaults(func=cmd_notify)
+
+    p = sub.add_parser("scale", help="سلّم التوسّع: من البحث إلى مال حقيقي (خطوة 26)")
+    common(p, data=False)
+    p.add_argument("action", nargs="?", default="status", choices=["status", "init", "promote", "demote"])
+    p.add_argument("--stage", help="مرحلة البداية/النزول (init/demote)")
+    p.add_argument("--note", help="سبب القرار — يُحفظ في السجل")
+    p.add_argument("--reason", help="سبب النزول (demote)")
+    p.add_argument("--return-pct", type=float, dest="return_pct", help="عائد المرحلة المقاس (بديل عن قراءة state)")
+    p.add_argument("--confirm-live", dest="confirm_live", action="store_true", help="تأكيد أن الترقية تعني مالاً حقيقياً")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_scale)
 
     p = sub.add_parser("portfolio", help="مخاطرة المحفظة المشتركة بين كل البوتات")
     common(p, data=False)

@@ -19,7 +19,8 @@ exchange ──ccxt──▶ ExchangeSession ──CSV cache──▶ DataSource
                        (تاريخ)          (حي/ورقي)      (مسح)      (OOS/WF/perm/MC)
                             └───────────────┴───────┬───────┴──────────────┘
                                                     ▼
-                              risk.size_position + CircuitBreakers + Executor
+          risk.size_position × portfolio.PortfolioGuard × scaling.ScalingLadder
+                                       + CircuitBreakers + Executor
                                                     ▼
                                         report / JSONL / Telegram / state
 ```

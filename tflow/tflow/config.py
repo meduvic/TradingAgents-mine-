@@ -183,6 +183,10 @@ class RiskConfig:
     max_daily_trades: int = 6
     tp1_fraction: float = 0.5
     move_stop_to_be_after_tp1: bool = True
+    #: trailing stop in R multiples (off by default: it changes every backtest)
+    trailing_enabled: bool = False
+    trailing_after_r: float = 1.0
+    trailing_gap_r: float = 0.75
 
     def validate(self) -> None:
         if not 0 < self.risk_per_trade <= 0.015:
@@ -195,6 +199,11 @@ class RiskConfig:
             raise ConfigError("max_leverage must be >= 1")
         if self.start_equity <= 0:
             raise ConfigError("start_equity must be positive")
+        if self.trailing_enabled:
+            if self.trailing_after_r <= 0:
+                raise ConfigError("trailing_after_r must be > 0")
+            if not 0 < self.trailing_gap_r < self.trailing_after_r:
+                raise ConfigError("trailing_gap_r must be in (0, trailing_after_r) — otherwise the trail locks nothing")
 
 
 @dataclass
@@ -273,6 +282,27 @@ class PortfolioConfig:
 
 
 @dataclass
+class ScalingConfig:
+    """The promotion ladder of catalog step 26 (see :mod:`tflow.scaling`)."""
+
+    enabled: bool = True
+    state_file: str = "state/scaling.json"
+    reports_dir: str = "reports"
+    micro_multiplier: float = 0.01
+    paper_days: int = 30
+    live_days: int = 30
+    ramp_factor: float = 1.25
+
+    def validate(self) -> None:
+        if not 0 < self.micro_multiplier <= 0.05:
+            raise ConfigError("scaling.micro_multiplier must be in (0, 0.05] — 'small' means small")
+        if self.paper_days < 0 or self.live_days < 1:
+            raise ConfigError("scaling.paper_days must be >= 0 and scaling.live_days >= 1")
+        if not 1.0 < self.ramp_factor <= 2.0:
+            raise ConfigError("scaling.ramp_factor must be in (1.0, 2.0]")
+
+
+@dataclass
 class ValidationConfig:
     oos_fraction: float = 0.3
     walk_forward_windows: int = 4
@@ -297,6 +327,7 @@ class Config:
     live: LiveConfig = field(default_factory=LiveConfig)
     alerts: AlertConfig = field(default_factory=AlertConfig)
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
+    scaling: ScalingConfig = field(default_factory=ScalingConfig)
     validation: ValidationConfig = field(default_factory=ValidationConfig)
     path: Path | None = None
 
@@ -315,6 +346,7 @@ class Config:
             "live": LiveConfig,
             "alerts": AlertConfig,
             "portfolio": PortfolioConfig,
+            "scaling": ScalingConfig,
             "validation": ValidationConfig,
         }
         kwargs: dict[str, Any] = {}
@@ -379,6 +411,7 @@ class Config:
         self.circuit_breakers.validate()
         self.engine.validate()
         self.portfolio.validate()
+        self.scaling.validate()
         if not self.symbols:
             raise ConfigError("at least one symbol is required")
         if self.risk.risk_per_trade * self.risk.max_open_positions > 0.05:

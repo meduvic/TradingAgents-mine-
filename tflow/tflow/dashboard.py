@@ -180,6 +180,7 @@ class Snapshot:
     reports: list[dict[str, Any]] = field(default_factory=list)
     log_files: list[str] = field(default_factory=list)
     portfolio: dict[str, Any] = field(default_factory=dict)
+    ladder: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -196,6 +197,7 @@ class Snapshot:
             "scorecard": self.scorecard,
             "positions": self.positions,
             "portfolio": self.portfolio,
+            "ladder": self.ladder,
             "reports": self.reports,
             "decisions": self.decisions[:50],
         }
@@ -219,6 +221,22 @@ def snapshot(cfg: Config, root: Path | str = ".") -> Snapshot:
         ).snapshot()
     except Exception:
         snap.portfolio = {}
+
+    try:
+        from .scaling import ScalingLadder
+
+        slug = cfg.symbols[0].replace("/", "").replace(":", "_").lower()
+        bot_id = f"{slug}-{cfg.timeframe}-{cfg.strategy.name}"
+        snap.ladder = ScalingLadder(
+            cfg.scaling,
+            bot_id,
+            root=root,
+            strategy=cfg.strategy.name,
+            symbol=cfg.symbols[0],
+            state_path=root / cfg.live.state_dir / f"live-{slug}-{cfg.timeframe}.json",
+        ).status()
+    except Exception:
+        snap.ladder = {}
 
     latest = _latest_report(root)
     if latest is not None:
@@ -383,6 +401,14 @@ def render_status(snap: Snapshot) -> str:
       السقف: {_fmt(snap.portfolio.get('max_total_risk', 0) * 100, 0, '%')} ·
       المتاح: {_fmt(snap.portfolio.get('remaining_budget', 0) * 100, 2, '%')}<br>
       بوتات نشطة: {len(snap.portfolio.get('bots') or {})}
+    </div></div>
+  <div class="card"><h2>سلّم التوسّع</h2>
+    <div class="kpi">×{_fmt(snap.ladder.get('multiplier', 1.0), 3)}</div>
+    <div class="muted">
+      المرحلة: {html.escape(str(snap.ladder.get('stage') or 'غير مُدار'))}<br>
+      البوابات: {_fmt(snap.ladder.get('gates', {}).get('passed', 0), 0)}/
+      {_fmt(snap.ladder.get('gates', {}).get('total', 5), 0)} ·
+      {_fmt(snap.ladder.get('days_in_stage', 0), 0)} يوم
     </div></div>
   <div class="card"><h2>المخاطرة</h2>
     <div class="muted">

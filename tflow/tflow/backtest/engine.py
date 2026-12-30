@@ -67,6 +67,7 @@ class Position:
     mae_r: float = 0.0
     mfe_r: float = 0.0
     be_moved: bool = False
+    trailed: bool = False
 
     @property
     def sign(self) -> int:
@@ -485,6 +486,17 @@ class Backtester:
                     # stopped out this bar: any entry armed earlier is void
                     pending_side = None
                     pending_idx = None
+
+                if pos is not None and cfg.risk.trailing_enabled:
+                    # The trail is applied *after* this bar's stop/target checks, so the
+                    # bar's own high cannot both tighten the stop and escape it.
+                    if pos.mfe_r >= cfg.risk.trailing_after_r:
+                        locked = (pos.mfe_r - cfg.risk.trailing_gap_r) * pos.risk_per_unit
+                        candidate = pos.entry + pos.sign * locked
+                        pos.stop = (
+                            max(pos.stop, candidate) if pos.side == "long" else min(pos.stop, candidate)
+                        )
+                        pos.trailed = True
 
                 if pos is not None:
                     strat_exit = bool(exit_long_a[i] if pos.side == "long" else exit_short_a[i])
