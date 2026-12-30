@@ -236,6 +236,8 @@ class LiveConfig:
     dry_run: bool = True
     data_source: str = "ccxt"
     max_bars_stale: int = 2
+    #: bars between checks that the exchange still holds the protective stop
+    stop_check_bars: int = 12
 
     def paths(self, root: Path) -> dict[str, Path]:
         return {
@@ -251,6 +253,23 @@ class AlertConfig:
     telegram_chat_env: str = "TFLOW_TELEGRAM_CHAT"
     enabled: bool = True
     heartbeat_hours: int = 12
+
+
+@dataclass
+class PortfolioConfig:
+    enabled: bool = True
+    max_total_risk: float = 0.05
+    state_file: str = "state/portfolio.json"
+    stale_after_s: int = 900
+    max_bots: int = 6
+
+    def validate(self) -> None:
+        if not 0 < self.max_total_risk <= 0.10:
+            raise ConfigError("portfolio.max_total_risk must be in (0, 0.10] — 5 % is the catalog ceiling")
+        if not 0 < self.stale_after_s <= 86_400:
+            raise ConfigError("portfolio.stale_after_s must be in (0, 86400]")
+        if self.max_bots < 1:
+            raise ConfigError("portfolio.max_bots must be >= 1")
 
 
 @dataclass
@@ -277,6 +296,7 @@ class Config:
     engine: EngineConfig = field(default_factory=EngineConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
     alerts: AlertConfig = field(default_factory=AlertConfig)
+    portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
     validation: ValidationConfig = field(default_factory=ValidationConfig)
     path: Path | None = None
 
@@ -294,6 +314,7 @@ class Config:
             "engine": EngineConfig,
             "live": LiveConfig,
             "alerts": AlertConfig,
+            "portfolio": PortfolioConfig,
             "validation": ValidationConfig,
         }
         kwargs: dict[str, Any] = {}
@@ -357,6 +378,7 @@ class Config:
         self.risk.validate()
         self.circuit_breakers.validate()
         self.engine.validate()
+        self.portfolio.validate()
         if not self.symbols:
             raise ConfigError("at least one symbol is required")
         if self.risk.risk_per_trade * self.risk.max_open_positions > 0.05:

@@ -26,11 +26,13 @@ import numpy as np
 import pandas as pd
 
 from .alerts import Notifier, format_trade
-from .broker import BotState, CcxtExecutor, Executor, Fill, PaperExecutor
+from .broker import BotState, CcxtExecutor, Executor, Fill, PaperExecutor, client_order_id
 from .config import Config
 from .data import DataSource, normalize_ohlcv, prepare_multi_timeframe, timeframe_to_offset
 from .regime import detect as detect_regime
-from .risk import CircuitBreakers, is_halted, size_position
+from .portfolio import PortfolioConfig, PortfolioGuard
+from .reconcile import reconcile_position, stop_is_gone
+from .risk import CircuitBreakers, halt, is_halted, size_position
 from .strategies.base import Strategy
 
 log = logging.getLogger("tflow.live")
@@ -238,6 +240,15 @@ class TradingBot:
             self.state.equity = float(config.risk.start_equity)
         self.decisions: list[Decision] = []
         self._warned: set[str] = set()
+        bot_id = f"{slug}-{config.timeframe}-{strategy.name}"
+        self.bot_id = bot_id
+        self.portfolio = PortfolioGuard(
+            PortfolioConfig(**vars(config.portfolio)), bot_id, root=self.root
+        )
+        #: how often to re-check that the exchange-side stop still exists
+        self.stop_check_bars = int(getattr(config.live, "stop_check_bars", 12) or 0)
+        self._bars_since_stop_check = 0
+        self.reconciled: dict[str, Any] | None = None
 
     # -- persistence ------------------------------------------------------- #
 
@@ -292,7 +303,15 @@ class TradingBot:
         if qty <= 0:
             return False
         fill: Fill = self.executor.market_order(
-            self.symbol, side, qty, ref_price=price, reason=reason, reduce_only=True
+            self.symbol,
+            side,
+            qty,
+            ref_price=price,
+            reason=reason,
+            reduce_only=True,
+            client_id=client_order_id(
+                "exit", self.symbol, side, datetime.now(timezone.utc).isoformat(timespec="minutes")
+            ),
         )
         sign = 1 if pos["side"] == "long" else -1
         pnl = (fill.price - float(pos["entry"])) * qty * sign - fill.fee
@@ -320,12 +339,145 @@ class TradingBot:
             self.state.position = None
         return True
 
+    def _exit_horizon(self) -> int:
+        bars_per_day = 24.0 / max(timeframe_to_offset(self.config.timeframe).total_seconds() / 3600.0, 1e-9)
+        return int(self.strategy.exit_horizon(bars_per_day))
+
+    def _open_risk(self) -> float:
+        """Current open risk in quote currency (0 when flat)."""
+        pos = self.state.position
+        if not pos:
+            return 0.0
+        return abs(float(pos.get("entry", 0.0)) - float(pos.get("stop", 0.0))) * float(pos.get("qty") or 0.0)
+
+    def _record_portfolio(self) -> None:
+        try:
+            self.portfolio.record(
+                equity=self.state.equity,
+                open_risk=self._open_risk(),
+                in_position=self.state.position is not None,
+                symbol=self.symbol,
+                strategy=self.strategy.name,
+            )
+        except OSError as exc:  # a read-only FS must not stop trading
+            log.warning("could not record portfolio state: %s", exc)
+
+    # -- reconciliation & stop watchdog ------------------------------------ #
+
+    def reconcile(self) -> dict[str, Any]:
+        """Compare the persisted position with the exchange's book.
+
+        Called once at start-up (before the first bar) so a lost order response or
+        a stop that fired while the bot was down cannot turn into a ghost trade.
+        """
+        if self.dry_run or not hasattr(self.executor, "fetch_positions"):
+            self.reconciled = {"verdict": "ok", "reason": "paper/dry-run: nothing to reconcile"}
+            return self.reconciled
+        try:
+            positions = self.executor.fetch_positions()
+        except Exception as exc:
+            self.reconciled = {"verdict": "unknown", "reason": f"could not read positions: {exc}"}
+            self._alert("warning", "تعذّرت مصالحة المراكز", f"`{exc}` — سيتابع البوت بلا تحقق")
+            return self.reconciled
+
+        exchange_qty = float(positions.get(self.symbol, 0.0))
+        result = reconcile_position(self.state.position, exchange_qty)
+        payload = result.to_dict()
+        self.reconciled = payload
+
+        if result.verdict == "halt":
+            halt(self.state_dir, f"reconcile: {result.reason}")
+            self._alert("error", "توقف: مركز مجهول على المنصة", f"`{result.reason}`")
+            self._log_decision(
+                Decision(
+                    datetime.now(timezone.utc).isoformat(),
+                    "halt",
+                    result.reason,
+                    self.symbol,
+                    equity=self.state.equity,
+                    details=payload,
+                )
+            )
+        elif result.verdict == "clear-local":
+            self.state.position = None
+            self._alert("warning", "تصحيح: لا مركز على المنصة", f"`{result.reason}`")
+            self._log_decision(
+                Decision(
+                    datetime.now(timezone.utc).isoformat(),
+                    "reconcile",
+                    result.reason,
+                    self.symbol,
+                    equity=self.state.equity,
+                    details=payload,
+                )
+            )
+        elif result.verdict == "adopt":
+            pos = self.state.position or {}
+            pos["qty"] = abs(exchange_qty)
+            pos["side"] = "long" if exchange_qty > 0 else "short"
+            self.state.position = pos
+            self._alert("warning", "تصحيح الحجم من المنصة", f"`{result.reason}`")
+        self.save()
+        return payload
+
+    def _verify_stop(self, pos: dict[str, Any]) -> None:
+        """Re-place the protective stop if the exchange no longer has it."""
+        if self.dry_run or not self.stop_check_bars:
+            return
+        order_id = pos.get("stop_order_id")
+        if not order_id or not hasattr(self.executor, "order_status"):
+            return
+        status = self.executor.order_status(self.symbol, str(order_id))
+        if not stop_is_gone(status):
+            return
+
+        self._alert(
+            "warning",
+            "أمر الوقف اختفى من المنصة",
+            f"الحالة: `{status}` — إعادة إنشاء الأمر على `{pos.get('stop')}`",
+        )
+        try:
+            new_id = self.executor.protective_stop(
+                self.symbol,
+                str(pos.get("side")),
+                float(pos.get("qty") or 0.0),
+                float(pos.get("stop") or 0.0),
+                client_id=client_order_id(
+                    "stop", self.symbol, str(pos.get("side")), datetime.now(timezone.utc).isoformat(timespec="hours")
+                ),
+            )
+        except Exception as exc:
+            self._alert("error", "فشل إعادة إنشاء أمر الوقف", f"`{exc}` — إغلاق المركز فوراً")
+            self._close(float(pos.get("qty") or 0.0), float(pos.get("stop") or 0.0), "no-protective-stop", final=True)
+            return
+        if new_id:
+            pos["stop_order_id"] = new_id
+            self._log_decision(
+                Decision(
+                    datetime.now(timezone.utc).isoformat(),
+                    "repair",
+                    "protective stop re-placed",
+                    self.symbol,
+                    price=float(pos.get("stop") or 0.0),
+                    equity=self.state.equity,
+                    details={"old_status": status, "new_stop_id": new_id},
+                )
+            )
+            self.save()
+
     def _manage(self, bar: pd.Series, row: pd.Series, ts: pd.Timestamp) -> bool:
         """Returns True if a position was closed this bar."""
         pos = self.state.position
         if not pos:
             return False
         pos["bars_held"] = int(pos.get("bars_held", 0)) + 1
+        self._bars_since_stop_check += 1
+        if self.stop_check_bars and self._bars_since_stop_check >= self.stop_check_bars:
+            self._bars_since_stop_check = 0
+            self._verify_stop(pos)
+            if not self.state.position:  # the watchdog had to flatten
+                return True
+            pos = self.state.position
         side = pos["side"]
         stop = float(pos["stop"])
         o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
@@ -374,12 +526,28 @@ class TradingBot:
         stop_raw = float(row.get("stop_long" if side == "long" else "stop_short", np.nan))
         if not np.isfinite(stop_raw):
             return False
+        risk_mult = self.portfolio.risk_multiplier(float(self.config.risk.risk_per_trade))
+        if risk_mult <= 0:
+            self._log_decision(
+                Decision(
+                    ts.isoformat(),
+                    "blocked",
+                    "portfolio risk budget exhausted (5% ceiling)",
+                    self.symbol,
+                    price,
+                    equity=self.state.equity,
+                    regime=regime,
+                    details={"portfolio": self.portfolio.snapshot()},
+                )
+            )
+            return False
         sizing = size_position(
             equity=self.state.equity,
             entry=price,
             stop=stop_raw,
             side=side,
             cfg=self.config.risk,
+            risk_multiplier=risk_mult,
         )
         if not sizing.ok:
             self._log_decision(
@@ -395,6 +563,7 @@ class TradingBot:
             sizing.qty,
             ref_price=price,
             reason=str(row.get("reason") or f"{self.strategy.name}-entry"),
+            client_id=client_order_id("entry", self.symbol, order_side, ts.isoformat()),
         )
         targets = plan_targets(
             price=fill.price,
@@ -426,7 +595,13 @@ class TradingBot:
 
         stop_id = None
         try:
-            stop_id = self.executor.protective_stop(self.symbol, side, fill.qty, sizing.stop)
+            stop_id = self.executor.protective_stop(
+                self.symbol,
+                side,
+                fill.qty,
+                sizing.stop,
+                client_id=client_order_id("stop", self.symbol, order_side, ts.isoformat()),
+            )
         except Exception as exc:  # a missing protective stop is an emergency
             self._alert("error", "فشل وضع وقف الخسارة", f"`{exc}` — إغلاق المركز فوراً")
             self._close(fill.qty, price, "no-protective-stop", final=True)
@@ -545,6 +720,7 @@ class TradingBot:
                 )
 
         self.state.last_bar_ts = ts.isoformat()
+        self._record_portfolio()
         self.save()
         cycle = Decision(
             ts.isoformat(),
@@ -575,6 +751,7 @@ class TradingBot:
             self.symbol, self.config.timeframe, self.strategy.name,
             "paper" if self.dry_run else "LIVE", type(self.feed).__name__, self.dry_run,
         )
+        self.reconcile()
         try:
             while True:
                 decision = self.step()

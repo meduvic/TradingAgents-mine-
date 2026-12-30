@@ -132,3 +132,34 @@ def test_bad_csv_path_exits_with_message(capsys, workspace):
 def test_live_requires_confirmation(capsys, workspace):
     assert main(["live", "--symbol", "BTC/USDT"]) == 1
     assert "i-understand-live-trading" in capsys.readouterr().err
+
+
+def test_portfolio_command_reports_the_shared_budget(workspace, capsys):
+    code = main(["portfolio", "--json"])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["max_total_risk"] == pytest.approx(0.05)
+    assert payload["total_open_risk"] == 0.0
+    assert payload["remaining_budget"] == pytest.approx(0.05)
+
+
+def test_portfolio_strict_fails_when_the_cap_is_breached(workspace, capsys):
+    from datetime import datetime, timezone
+
+    path = workspace / "state" / "portfolio.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "bots": {
+                    "greedy": {
+                        "equity": 10_000,
+                        "open_risk": 900.0,  # 9% — over the 5% ceiling
+                        "in_position": True,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                }
+            }
+        )
+    )
+    assert main(["portfolio", "--strict"]) == 1

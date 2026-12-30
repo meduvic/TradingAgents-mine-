@@ -45,9 +45,11 @@ from .data import (
     ExchangeSession,
     attach_funding,
     generate_synthetic,
+    infer_timeframe,
     prepare_multi_timeframe,
     read_csv,
     read_funding_csv,
+    resample_ohlcv,
     synthetic_funding,
     write_csv,
 )
@@ -132,7 +134,13 @@ def _data(
         path = getattr(args, "csv", None)
         if not path:
             raise DataError("--csv is required when --source csv")
-        return read_csv(path), f"csv:{path}"
+        raw = read_csv(path)
+        native = infer_timeframe(raw.index)
+        label = f"csv:{path}"
+        if native and native != timeframe:
+            raw = resample_ohlcv(raw, timeframe)
+            label = f"{label} ({native}→{timeframe})"
+        return raw, label
 
     session = ExchangeSession(
         exchange_id=cfg.exchange.id,
@@ -203,9 +211,12 @@ def _with_funding(
 
 
 def _prepared(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    htf = cfg.higher_timeframe
+    if htf == cfg.timeframe:  # a 4h bot needs a 1d confirmation, not itself
+        htf = "1d"
     return prepare_multi_timeframe(
         df,
-        higher_timeframe=cfg.higher_timeframe,
+        higher_timeframe=htf,
         fast=int(cfg.strategy.params["trend_ema_fast"]),
         slow=int(cfg.strategy.params["trend_ema_slow"]),
     )
@@ -702,14 +713,57 @@ def cmd_live(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_portfolio(args: argparse.Namespace) -> int:
+    """Shared risk budget across every bot on this account (catalog step 24)."""
+    from .portfolio import PortfolioConfig, PortfolioGuard
+
+    cfg = _config(args)
+    guard = PortfolioGuard(PortfolioConfig(**vars(cfg.portfolio)), bot_id="cli", root=Path.cwd())
+    snap = guard.snapshot()
+    if args.json:
+        print(json.dumps(snap, indent=2, ensure_ascii=False, default=str))
+        return 0 if not args.strict or snap["total_open_risk"] <= snap["max_total_risk"] else 1
+
+    print(f"\n=== المحفظة ===  ({len(snap['bots'])} بوت نشط)")
+    print(f"  رأس المال الإجمالي: {snap['portfolio_equity']:,.2f}")
+    print(f"  المخاطرة المفتوحة: {snap['total_open_risk']:.2%} من أصل {snap['max_total_risk']:.0%}")
+    print(f"  المتاح لصفقة جديدة: {snap['remaining_budget']:.2%}")
+    if snap["bots"]:
+        rows = [
+            {
+                "bot": name,
+                "equity": round(float(row.get("equity") or 0), 2),
+                "open_risk": round(float(row.get("open_risk") or 0), 2),
+                "in_position": "نعم" if row.get("in_position") else "لا",
+                "symbol": row.get("symbol") or "",
+                "updated": str(row.get("updated_at") or "")[:19],
+            }
+            for name, row in snap["bots"].items()
+        ]
+        _print_table(rows, ["bot", "equity", "open_risk", "in_position", "symbol", "updated"])
+    else:
+        print("  لا بوتات مسجّلة بعد — تُسجّل نفسها عند أول دورة تشغيل.")
+    over = snap["total_open_risk"] > snap["max_total_risk"]
+    if over:
+        print("  ⚠ تجاوز السقف — أوقف بوتاً أو أغلق مركزاً قبل أي دخول جديد.", file=sys.stderr)
+    return 0 if not (args.strict and over) else 1
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     cfg = _config(args)
     state_dir = Path(cfg.live.state_dir)
     breakers = CircuitBreakers(cfg.circuit_breakers, state_dir / "breakers.json")
+    from .portfolio import PortfolioConfig, PortfolioGuard
+
+    guard = PortfolioGuard(PortfolioConfig(**vars(cfg.portfolio)), bot_id="cli", root=Path.cwd())
     summary: dict[str, Any] = {
         "kill_switch": is_halted(state_dir),
         "breakers": breakers.summary(),
         "trading_now": breakers.can_trade(datetime.now(timezone.utc))[0] and not is_halted(state_dir),
+        "portfolio": {
+            k: guard.snapshot()[k]
+            for k in ("max_total_risk", "total_open_risk", "remaining_budget", "portfolio_equity")
+        },
     }
     states = []
     for path in sorted(state_dir.glob("live-*.json")):
@@ -774,8 +828,11 @@ def cmd_journal(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Environment + safety self-check before risking anything."""
+    from .health import check_clock, check_key_permissions
+
     cfg = _config(args)
     checks: list[tuple[str, bool, str]] = []
+    warnings: list[tuple[str, str]] = []
     checks.append(("python >= 3.10", sys.version_info >= (3, 10), sys.version.split()[0]))
     try:
         import ccxt  # noqa: F401,PLC0415
@@ -794,9 +851,47 @@ def cmd_doctor(args: argparse.Namespace) -> int:
          f"{cfg.risk.risk_per_trade * cfg.risk.max_open_positions:.2%}")
     )
     checks.append(("hit BTC volume symbol", "BTC/USDT" in cfg.symbols or bool(cfg.symbols), ",".join(cfg.symbols)))
+
+    # ---- clock + key permissions: only the venue (or the OS) can answer ---- #
+    client = None
+    if key and secret and not getattr(args, "offline", False):
+        try:
+            from .data import ExchangeSession
+
+            client = ExchangeSession(
+                exchange_id=cfg.exchange.id,
+                market_type=cfg.exchange.market_type,
+                sandbox=cfg.exchange.sandbox,
+                api_key=key,
+                secret=secret,
+            ).client
+        except Exception as exc:
+            warnings.append(("exchange session", f"could not connect: {exc}"))
+
+    clock = check_clock(client)
+    if clock.synchronized is None:
+        warnings.append(("clock", f"{clock.source}: {clock.detail}"))
+    else:
+        checks.append(("clock synchronized", bool(clock.synchronized), clock.detail))
+
+    if client is not None:
+        perms = check_key_permissions(client, cfg.exchange.id)
+        if perms.safe is None:
+            warnings.append(("API key permissions", perms.detail))
+        else:
+            checks.append(
+                ("API key cannot withdraw", bool(perms.safe),
+                 "withdrawals " + ("ENABLED — revoke this key" if perms.withdrawals_enabled else "disabled"))
+            )
+
     for name, ok, detail in checks:
         print(f"  {'✓' if ok else '✗'} {name}" + (f"  ({detail})" if detail else ""))
-    hard_fail = [c for c in checks if not c[1] and c[0] in ("risk per trade <= 1.5%", "net open risk <= 5%")]
+    for name, detail in warnings:
+        print(f"  ⚠ {name}  ({detail})")
+    hard_fail = [
+        c for c in checks
+        if not c[1] and c[0] in ("risk per trade <= 1.5%", "net open risk <= 5%", "API key cannot withdraw")
+    ]
     return 0 if not hard_fail else 1
 
 
@@ -883,6 +978,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--i-understand-live-trading", dest="i_understand_live_trading", action="store_true")
     p.set_defaults(func=cmd_live)
 
+    p = sub.add_parser("portfolio", help="مخاطرة المحفظة المشتركة بين كل البوتات")
+    common(p, data=False)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--strict", action="store_true", help="اخرج بكود 1 إن تجاوزت المخاطرة السقف")
+    p.set_defaults(func=cmd_portfolio)
+
     p = sub.add_parser("status", help="حالة البوتات ودوائر الأمان")
     common(p, data=False)
     p.set_defaults(func=cmd_status)
@@ -919,6 +1020,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="فحص البيئة والأمان")
     common(p, data=False)
+    p.add_argument("--offline", action="store_true", help="تخطَّ فحص المنصة (ساعة/صلاحيات المفتاح)")
     p.set_defaults(func=cmd_doctor)
 
     return parser

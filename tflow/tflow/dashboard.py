@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .config import Config
+from .portfolio import PortfolioConfig, PortfolioGuard
 from .risk import is_halted  # kill-switch file: state/HALT
 
 ACCENT = "#6ee7b7"
@@ -178,6 +179,7 @@ class Snapshot:
     decisions: list[dict[str, Any]] = field(default_factory=list)
     reports: list[dict[str, Any]] = field(default_factory=list)
     log_files: list[str] = field(default_factory=list)
+    portfolio: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -193,6 +195,7 @@ class Snapshot:
             "metrics": self.metrics,
             "scorecard": self.scorecard,
             "positions": self.positions,
+            "portfolio": self.portfolio,
             "reports": self.reports,
             "decisions": self.decisions[:50],
         }
@@ -209,6 +212,13 @@ def snapshot(cfg: Config, root: Path | str = ".") -> Snapshot:
     log_dir = root / cfg.live.log_dir
     if log_dir.is_dir():
         snap.log_files = sorted(p.name for p in log_dir.glob("decisions-*.jsonl"))[-7:]
+
+    try:
+        snap.portfolio = PortfolioGuard(
+            PortfolioConfig(**vars(cfg.portfolio)), bot_id="dashboard", root=root
+        ).snapshot()
+    except Exception:
+        snap.portfolio = {}
 
     latest = _latest_report(root)
     if latest is not None:
@@ -367,6 +377,13 @@ def render_status(snap: Snapshot) -> str:
   <div class="card"><h2>الأصول</h2>
     <div>{html.escape(', '.join(snap.cfg.symbols))}</div>
     <div class="muted" style="margin-top:8px">رأس المال: {_fmt(snap.cfg.risk.start_equity, 0, ' $')}</div></div>
+  <div class="card"><h2>مخاطرة المحفظة</h2>
+    <div class="kpi">{_fmt(snap.portfolio.get('total_open_risk', 0) * 100, 2, '%')}</div>
+    <div class="muted">
+      السقف: {_fmt(snap.portfolio.get('max_total_risk', 0) * 100, 0, '%')} ·
+      المتاح: {_fmt(snap.portfolio.get('remaining_budget', 0) * 100, 2, '%')}<br>
+      بوتات نشطة: {len(snap.portfolio.get('bots') or {})}
+    </div></div>
   <div class="card"><h2>المخاطرة</h2>
     <div class="muted">
       لكل صفقة: {_fmt(snap.cfg.risk.risk_per_trade * 100, 2, '%')} ·

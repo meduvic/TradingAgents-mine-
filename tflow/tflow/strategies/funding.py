@@ -49,8 +49,8 @@ class FundingStrategy(Strategy):
     description = "Crowded-shorts funding squeeze (long-biased) with ATR stops and a 7-day horizon"
     allowed_regimes = ("bull", "bear", "chop")
     requires = ("funding",)
-    #: funding extremes unwind over days, not hours (7 days on 1h bars)
-    time_exit_bars = 168
+    #: funding extremes unwind over days, not hours
+    time_exit_days = 7.0
     #: no fixed take-profit: the exit *is* the thesis — funding back past the
     #: median, or the 7-day horizon. A fixed target cuts the winner that pays
     #: for the six stops around it (measured: 2R/5R targets turn +16.5% into −2.9%).

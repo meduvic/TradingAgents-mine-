@@ -517,6 +517,30 @@ def synthetic_funding(
 # --------------------------------------------------------------------------- #
 
 
+def infer_timeframe(index: pd.DatetimeIndex) -> str | None:
+    """Best-effort bar spacing of a series (``1h``, ``4h``, ``15m``, ``1d`` …).
+
+    A CSV does not carry its timeframe. Guessing it wrong silently turns a 1h
+    backtest into a "4h" one, so the CLI infers it and resamples explicitly.
+    """
+    if len(index) < 3:
+        return None
+    diffs = pd.Series(index).diff().dropna()
+    if diffs.empty:
+        return None
+    step = diffs.mode()
+    if step.empty:
+        return None
+    minutes = int(round(step.iloc[0].total_seconds() / 60))
+    if minutes <= 0:
+        return None
+    if minutes % 1440 == 0:
+        return f"{minutes // 1440}d"
+    if minutes % 60 == 0:
+        return f"{minutes // 60}h"
+    return f"{minutes}m"
+
+
 def resample_ohlcv(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     """Aggregate lower-timeframe bars into a higher timeframe (label = bar open)."""
     rule = pd.tseries.frequencies.to_offset(timeframe_to_offset(timeframe))
