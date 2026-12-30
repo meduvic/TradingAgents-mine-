@@ -77,6 +77,11 @@ risk:
   max_daily_trades: 6        # حماية من فرط التداول
   tp1_fraction: 0.5          # اخرج 50% عند الهدف الأول
   move_stop_to_be_after_tp1: true
+  # وقف متحرك (اختياري): بعد +1R، ابقِ الوقف 0.75R خلف أفضل سعر
+  # القياس على BTC 4h: يحسّن بوت التمويل (3→4 بوابات) ويُضعف الاختراق (4→3)
+  trailing_enabled: false
+  trailing_after_r: 1.0
+  trailing_gap_r: 0.75
 
 # دوائر الأمان (خطوة 19)
 circuit_breakers:
@@ -113,6 +118,16 @@ portfolio:
   state_file: state/portfolio.json
   stale_after_s: 900         # بوت لم يرسل نبضة خلال 15 دقيقة لا يستهلك الميزانية
   max_bots: 6
+
+# سلّم التوسّع (خطوة 26) — يُدار بأمر `tflow scale`
+scaling:
+  enabled: true
+  state_file: state/scaling.json
+  reports_dir: reports
+  micro_multiplier: 0.01     # الدرجة الحقيقية الأولى = 1% من المخاطرة العادية
+  paper_days: 30             # 30 يوماً ورقي قبل أي مال
+  live_days: 30              # 30 يوماً لكل تصعيد لاحق
+  ramp_factor: 1.25          # ×1.25 كل 30 يوماً
 
 alerts:
   enabled: true

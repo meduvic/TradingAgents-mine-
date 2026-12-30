@@ -31,6 +31,7 @@ from .config import Config
 from .data import DataSource, normalize_ohlcv, prepare_multi_timeframe, timeframe_to_offset
 from .regime import detect as detect_regime
 from .portfolio import PortfolioConfig, PortfolioGuard
+from .scaling import ScalingLadder
 from .reconcile import reconcile_position, stop_is_gone
 from .risk import CircuitBreakers, halt, is_halted, size_position
 from .strategies.base import Strategy
@@ -244,6 +245,15 @@ class TradingBot:
         self.bot_id = bot_id
         self.portfolio = PortfolioGuard(
             PortfolioConfig(**vars(config.portfolio)), bot_id, root=self.root
+        )
+        #: catalog step 26 — how much real capital this bot has *earned*
+        self.scaling = ScalingLadder(
+            config.scaling,
+            bot_id,
+            root=self.root,
+            strategy=strategy.name,
+            symbol=symbol,
+            state_path=self.state_path,
         )
         #: how often to re-check that the exchange-side stop still exists
         self.stop_check_bars = int(getattr(config.live, "stop_check_bars", 12) or 0)
@@ -481,6 +491,10 @@ class TradingBot:
         side = pos["side"]
         stop = float(pos["stop"])
         o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        r_unit = float(pos.get("risk_per_unit") or 0.0) or 1e-9
+        sign = 1 if side == "long" else -1
+        favourable = h if sign > 0 else l
+        pos["mfe_r"] = max(float(pos.get("mfe_r") or 0.0), (favourable - float(pos["entry"])) * sign / r_unit)
 
         gapped = (o <= stop) if side == "long" else (o >= stop)
         touched = (l <= stop) if side == "long" else (h >= stop)
@@ -511,6 +525,23 @@ class TradingBot:
             break
 
         pos = self.state.position
+        if pos and pos["qty"] > 1e-12 and self.config.risk.trailing_enabled:
+            # Same rule as the backtester: tighten *after* this bar's stop/target
+            # checks, so the bar's own high cannot both trail the stop and escape it.
+            r_unit = float(pos.get("risk_per_unit") or 0.0) or 1e-9
+            mfe_r = float(pos.get("mfe_r") or 0.0)
+            if mfe_r >= self.config.risk.trailing_after_r:
+                locked = (mfe_r - self.config.risk.trailing_gap_r) * r_unit
+                candidate = float(pos["entry"]) + (1 if side == "long" else -1) * locked
+                current = float(pos["stop"])
+                if side == "long" and candidate > current:
+                    pos["stop"] = candidate
+                    self.state.position = pos  # type: ignore[assignment]
+                elif side == "short" and candidate < current:
+                    pos["stop"] = candidate
+                    self.state.position = pos  # type: ignore[assignment]
+
+        pos = self.state.position
         if pos and pos["qty"] > 1e-12:
             strat_exit = bool(row.get("exit_long" if side == "long" else "exit_short"))
             timed_out = int(pos.get("bars_held", 0)) >= int(self.strategy.exit_horizon())
@@ -526,7 +557,24 @@ class TradingBot:
         stop_raw = float(row.get("stop_long" if side == "long" else "stop_short", np.nan))
         if not np.isfinite(stop_raw):
             return False
-        risk_mult = self.portfolio.risk_multiplier(float(self.config.risk.risk_per_trade))
+        portfolio_mult = self.portfolio.risk_multiplier(float(self.config.risk.risk_per_trade))
+        ladder_mult = self.scaling.multiplier()
+        if ladder_mult <= 0:
+            ladder = self.scaling.status()
+            self._log_decision(
+                Decision(
+                    ts.isoformat(),
+                    "blocked",
+                    f"ladder stage '{ladder.get('stage')}' allows no real capital",
+                    self.symbol,
+                    price,
+                    equity=self.state.equity,
+                    regime=regime,
+                    details={"ladder": ladder},
+                )
+            )
+            return False
+        risk_mult = portfolio_mult * ladder_mult
         if risk_mult <= 0:
             self._log_decision(
                 Decision(
@@ -586,6 +634,7 @@ class TradingBot:
             "risk_per_unit": abs(fill.price - sizing.stop),
             "targets": targets,
             "bars_held": 0,
+            "mfe_r": 0.0,
             "opened_at": fill.ts,
             "reason": str(row.get("reason") or self.strategy.name),
             "realized": 0.0,
@@ -618,6 +667,7 @@ class TradingBot:
                     "targets": [round(t["price"], 8) for t in targets],
                     "risk_amount": round(sizing.risk_amount, 4),
                     "leverage": round(sizing.leverage, 3),
+                    "ladder_multiplier": round(ladder_mult, 6),
                 },
             )
         )

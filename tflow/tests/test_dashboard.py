@@ -185,3 +185,18 @@ def test_server_binds_all_interfaces_by_default():
         assert srv.server_address[0] == "0.0.0.0"
     finally:
         srv.server_close()
+
+
+def test_status_page_shows_the_scaling_ladder(root: Path):
+    from tflow.scaling import ScalingConfig, ScalingLadder
+
+    cfg = Config()
+    slug = cfg.symbols[0].replace("/", "").lower()
+    ScalingLadder(
+        ScalingConfig(), f"{slug}-{cfg.timeframe}-{cfg.strategy.name}",
+        root=root, strategy=cfg.strategy.name, reports_dir=root / "reports",
+    ).init()
+    snap = snapshot(cfg, root)
+    assert snap.ladder["stage"] == "research"
+    page = render_status(snap)
+    assert "سلّم التوسّع" in page and "research" in page

@@ -38,6 +38,9 @@
 - [ ] **النبضة تعمل**: `systemctl list-timers tflow-heartbeat.timer` يُظهر التشغيل القادم، و`/var/lib/tflow/heartbeat.log` يتغيّر.
 - [ ] **Notion** (إن استُخدم): `tflow journal --push-notion` أدخل صفاً واحداً فعلياً في القاعدة.
 - [ ] **التصفية** (إن استُخدمت): `tflow fetch --liquidations --liquidations-out ...` كتب ملفاً غير فارغ.
+- [ ] **السلّم مُفعّل**: `tflow scale` يُظهر مرحلة، لا «غير مُدار» — والمضاعف ليس 1.0 بلا دليل.
+- [ ] **الترقية موثّقة**: آخر `promote` في `state/scaling.json` يحمل `note` و`gates`.
+- [ ] **الوقف المتحرك قرار لا افتراض**: `risk.trailing_enabled` مضبوط بقصد، مع رقم من `validate`.
 - [ ] السجلات تُقرأ يومياً: `logs/decisions-YYYY-MM-DD.jsonl`.
 
 ## هـ. التحول إلى الحقيقي
