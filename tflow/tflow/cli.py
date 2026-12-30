@@ -286,19 +286,35 @@ def _validation_sections(report: dict[str, Any]) -> list[tuple[str, str]]:
     wf = report.get("walk_forward", {})
     if wf:
         agg = wf.get("aggregate", {})
-        sections.append(
-            (
-                "اختبار المشي للأمام",
-                _kv_html(
-                    {
-                        "عائد مجمّع": f"{agg.get('total_return_pct')}%",
-                        "شارب مجمّع": agg.get("sharpe"),
-                        "نوافذ موجبة": wf.get("oos_positive_window_share"),
-                        "متين": "نعم" if wf.get("robust") else "لا",
-                    }
-                ),
+        by_spec = wf.get("by_spec") or {}
+        rows = {
+            "عائد مجمّع": f"{agg.get('total_return_pct')}%",
+            "شارب مجمّع": agg.get("sharpe"),
+            "نوافذ صالحة": f"{wf.get('valid_windows')}/{wf.get('windows')}",
+            "نوافذ موجبة": wf.get("oos_positive_window_share"),
+            "وسيط النوافذ": f"{wf.get('median_window_return_pct')}%",
+            "قيمة p (bootstrap)": wf.get("bootstrap_p"),
+            "كفاءة المشي للأمام": wf.get("walk_forward_efficiency"),
+            "متين": "نعم — على كل عدد نوافذ" if wf.get("robust") else "لا",
+        }
+        for n, spec in by_spec.items():
+            rows[f"نوافذ {n}: الحكم"] = (
+                ("متين" if spec.get("robust") else "غير متين")
+                + f" · صالح {spec.get('valid_windows')}/{spec.get('windows')}"
+                + f" · p={spec.get('bootstrap_p')}"
+                + (f" · {spec['error']}" if spec.get("error") else "")
             )
-        )
+        failed = [k for k, v in (wf.get("checks") or {}).items() if not v]
+        if failed:
+            rows["الشروط الفاشلة"] = "، ".join(failed)
+        invalid = [
+            f"w{w['window']}: {w.get('invalid_reason')}"
+            for w in (wf.get("window_reports") or [])
+            if not w.get("valid")
+        ]
+        if invalid:
+            rows["نوافذ مستبعدة"] = " · ".join(invalid)
+        sections.append(("اختبار المشي للأمام", _kv_html(rows)))
     perm = report.get("permutation", {})
     if perm:
         sections.append(
@@ -639,25 +655,31 @@ def cmd_walkforward(args: argparse.Namespace) -> int:
     df, label = _data(cfg, args, symbol=symbol)
     df, _ = _with_funding(df, cfg, args, label)
     wf = walk_forward(cfg, _prepared(df, cfg), cfg.strategy.name, windows=args.windows,
-                      max_combos=args.max_combos, symbol=symbol)
+                      max_combos=args.max_combos or cfg.validation.wf_max_combos, symbol=symbol)
     rows = []
     for w in wf["window_reports"]:
         tm = w.get("test_metrics", {})
         rows.append(
             {
                 "window": w["window"],
-                "test_start": w["test_start"][:10],
-                "test_end": w["test_end"][:10],
+                "test_start": (w.get("test_start") or "")[:10],
+                "test_end": (w.get("test_end") or "")[:10],
                 "return%": tm.get("total_return_pct"),
                 "sharpe": tm.get("sharpe"),
                 "trades": tm.get("num_trades"),
                 "dd%": tm.get("max_drawdown_pct"),
+                "valid": bool(w.get("valid", True)),
+                "note": w.get("invalid_reason", ""),
             }
         )
-    _print_table(rows, ["window", "test_start", "test_end", "return%", "sharpe", "trades", "dd%"])
+    _print_table(rows, ["window", "test_start", "test_end", "return%", "sharpe", "trades", "dd%", "valid", "note"])
     agg = wf["aggregate"]
     print(f"\nالإجمالي: {agg['total_return_pct']:+.2f}% · شارب {agg['sharpe']:.2f} · "
-          f"نوافذ موجبة {wf['oos_positive_window_share']:.0%} · متين: {'نعم' if wf['robust'] else 'لا'}")
+          f"نوافذ موجبة {wf['oos_positive_window_share']:.0%} · "
+          f"صالحة {wf.get('valid_windows')}/{wf.get('windows')} · "
+          f"p={wf.get('bootstrap_p')} · متين: {'نعم' if wf['robust'] else 'لا'}")
+    for name, ok in (wf.get("checks") or {}).items():
+        print(f"  {'✓' if ok else '✗'} {name}")
     out = Path(args.out or f"reports/walkforward-{cfg.strategy.name}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     payload = {k: v for k, v in wf.items() if k != "equity"}
@@ -1178,7 +1200,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("walkforward", help="اختبار المشي للأمام فقط")
     common(p)
     p.add_argument("--windows", type=int, default=4)
-    p.add_argument("--max-combos", dest="max_combos", type=int, default=12)
+    p.add_argument("--max-combos", dest="max_combos", type=int, default=None,
+                   help="عدد التركيبات لكل نافذة (افتراضياً validation.wf_max_combos)")
     p.set_defaults(func=cmd_walkforward)
 
     p = sub.add_parser("scan", help="مسح الأحجام وأنظمة السوق (بدون تنفيذ)")

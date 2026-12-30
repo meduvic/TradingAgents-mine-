@@ -261,6 +261,79 @@ def _degradation(ins: dict[str, Any], oos: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 
+#: A test window with fewer trades than this cannot judge a strategy — it is not
+#: evidence *against* it either, so it is marked invalid instead of counted as a loss.
+MIN_WINDOW_TRADES = 3
+
+#: A verdict needs at least this many judgeable windows, and at least this share of
+#: them. The absolute count matters more than the share: pre-2021 windows are
+#: structurally unusable for a funding bot (no funding history exists), so a fixed
+#: share would reject it forever however good the edge — but three windows is still
+#: the minimum for the word "consistency" to mean anything.
+MIN_VALID_WINDOWS = 3
+MIN_VALID_WINDOW_SHARE = 0.5
+
+#: Pre-registered pass thresholds (fixed *before* looking at any result, so the gate
+#: cannot be tuned into a rubber stamp). See ``docs/validation-gate.md``.
+WF_CRITERIA = {
+    "min_valid_windows": MIN_VALID_WINDOWS,
+    "min_valid_share": MIN_VALID_WINDOW_SHARE,
+    "min_positive_share": 0.6,
+    "min_median_return_pct": 0.0,
+    "min_aggregate_return_pct": 0.0,
+    "max_bootstrap_p": 0.10,
+    "min_efficiency": 0.3,
+}
+
+
+#: A window where less than this share of the strategy's required inputs exists
+#: cannot be traded by construction — it is a data gap, not a bad edge.
+MIN_INPUT_COVERAGE = 0.5
+
+
+def _window_coverage(seg: pd.DataFrame, strategy: Any) -> str | None:
+    """Return a reason when a window lacks the inputs the strategy *requires*.
+
+    Price history runs from 2017, funding history from 2021. A funding bot tested
+    on a 2017–2020 window cannot trade *by construction*; counting that window as
+    a loss punishes the bot for missing data instead of missing edge. Only
+    ``strategy.requires`` is checked — a breakout bot ignores funding columns that
+    happen to sit in the frame.
+    """
+    for col in getattr(strategy, "requires", ()) or ():
+        # ``requires`` names the *input* (e.g. "funding"); the frame carries the
+        # derived columns ("funding_z", "funding_pct", …). Accept either spelling.
+        candidates = [c for c in seg.columns if c == col or c.startswith(f"{col}_")]
+        if not candidates:
+            return f"strategy requires '{col}' but the frame has no such column"
+        coverage = max(float(seg[c].notna().mean()) for c in candidates)
+        if coverage < MIN_INPUT_COVERAGE:
+            return f"'{col}' covers only {coverage:.0%} of this window (needs {MIN_INPUT_COVERAGE:.0%})"
+    return None
+
+
+def _block_bootstrap_p(returns: np.ndarray, *, runs: int, block: int, seed: int) -> float:
+    """One-sided p-value for "the mean bar return is > 0" under a block bootstrap.
+
+    Returns are serially dependent (volatility clusters), so i.i.d. resampling
+    understates the variance. Blocks of ~2 days at 4h keep the dependence.
+    """
+    r = np.asarray(returns, dtype=float)
+    r = r[np.isfinite(r)]
+    if r.size < 20:
+        return 1.0
+    block = max(1, min(block, r.size // 4))
+    n_blocks = int(np.ceil(r.size / block))
+    starts = np.arange(0, r.size - block + 1)
+    rng = np.random.default_rng(seed)
+    means = np.empty(runs, dtype=float)
+    for i in range(runs):
+        idx = rng.choice(starts, size=n_blocks, replace=True)
+        sample = np.concatenate([r[j: j + block] for j in idx])[: r.size]
+        means[i] = sample.mean()
+    return float(np.mean(means <= 0.0))
+
+
 def walk_forward(
     config: Config,
     df: pd.DataFrame,
@@ -272,8 +345,22 @@ def walk_forward(
     max_combos: int = 12,
     objective: str | None = None,
     symbol: str = "SYNTH",
+    bootstrap_runs: int = 500,
 ) -> dict[str, Any]:
-    """Rolling optimise-then-trade. The stitched equity is the honest curve."""
+    """Rolling optimise-then-trade, judged only on windows that can be judged.
+
+    The stitched test equity is the honest curve. Windows are declared **invalid**
+    (and excluded from the verdict) when they cannot test anything:
+
+    * the strategy's optional inputs (funding, liquidations) do not cover the block;
+    * the in-sample optimiser found no parameter set with enough trades;
+    * the test block produced fewer than :data:`MIN_WINDOW_TRADES` trades.
+
+    A verdict needs evidence: at least :data:`MIN_VALID_WINDOW_SHARE` of the windows
+    valid, and then each pre-registered check in :data:`WF_CRITERIA` must pass —
+    positive share, median window, aggregate return, a block-bootstrap p-value on
+    the mean return, and walk-forward efficiency (OOS Sharpe / in-sample Sharpe).
+    """
     name = strategy_name or config.strategy.name
     windows = windows or config.validation.walk_forward_windows
     df = normalize_ohlcv(df)
@@ -287,13 +374,29 @@ def walk_forward(
     curve_parts: list[pd.Series] = []
     window_reports: list[dict[str, Any]] = []
     stitched_trades: list[Any] = []
+    is_sharpes: list[float] = []
+    probe = get_strategy(name, config.strategy.params)
 
     for w in range(windows):
         seg = usable.iloc[bounds[w]: bounds[w + 1]]
         cut = int(len(seg) * train_frac)
         train_seg = seg.iloc[:cut]
         test_seg = seg.iloc[cut:]
+        base_report: dict[str, Any] = {
+            "window": w,
+            "train_start": train_seg.index[0].isoformat() if len(train_seg) else None,
+            "train_end": train_seg.index[-1].isoformat() if len(train_seg) else None,
+            "test_start": test_seg.index[0].isoformat() if len(test_seg) else None,
+            "test_end": test_seg.index[-1].isoformat() if len(test_seg) else None,
+        }
         if len(train_seg) < 150 or len(test_seg) < 30:
+            window_reports.append(
+                {**base_report, "valid": False, "invalid_reason": "window too small to judge"}
+            )
+            continue
+        missing = _window_coverage(seg, probe)
+        if missing:
+            window_reports.append({**base_report, "valid": False, "invalid_reason": missing})
             continue
         try:
             opt = optimize(
@@ -301,52 +404,165 @@ def walk_forward(
                 objective=objective, min_trades=5, start_equity=equity, symbol=symbol,
             )
         except Exception as exc:  # pragma: no cover - defensive
-            window_reports.append({"window": w, "error": str(exc)})
+            window_reports.append(
+                {**base_report, "valid": False, "invalid_reason": f"optimiser failed: {exc}"}
+            )
             continue
-        params = opt.best_params if opt.best else dict(config.strategy.params)
+        if opt.best is None:
+            # Falling back to defaults here would secretly test a parameter set the
+            # window never earned; say so instead.
+            window_reports.append(
+                {**base_report, "valid": False,
+                 "invalid_reason": "no in-sample parameter set produced enough trades"}
+            )
+            continue
+        params = opt.best_params
         test_start = test_seg.index[0]
         test_end = test_seg.index[-1]
         result = run_backtest(
             config, df, get_strategy(name, params), symbol=symbol,
             start=test_start, end=test_end, start_equity=equity,
         )
+        trades = int(result.metrics.get("num_trades") or 0)
+        if trades < MIN_WINDOW_TRADES:
+            window_reports.append(
+                {**base_report, "valid": False,
+                 "invalid_reason": f"only {trades} test trades (< {MIN_WINDOW_TRADES})",
+                 "test_metrics": result.metrics}
+            )
+            continue
         equity = float(result.equity.iloc[-1])
         curve_parts.append(result.equity)
         stitched_trades.extend(result.trades)
+        is_sharpes.append(float(opt.best.metrics.get("sharpe") or 0.0))
         window_reports.append(
             {
-                "window": w,
-                "train_start": train_seg.index[0].isoformat(),
-                "train_end": train_seg.index[-1].isoformat(),
-                "test_start": test_start.isoformat(),
-                "test_end": test_end.isoformat(),
+                **base_report,
+                "valid": True,
                 "params": params,
-                "in_sample_score": round(opt.best.score, 4) if opt.best else None,
+                "in_sample_score": round(opt.best.score, 4),
+                "in_sample_sharpe": float(opt.best.metrics.get("sharpe") or 0.0),
                 "test_metrics": result.metrics,
             }
         )
 
+    valid_windows = [w for w in window_reports if w.get("valid")]
     if not curve_parts:
-        raise ValueError("walk-forward produced no test windows")
+        causes: dict[str, list[int]] = {}
+        for w in window_reports:
+            causes.setdefault(str(w.get("invalid_reason") or "unknown"), []).append(int(w["window"]))
+        detail = "; ".join(f"w{ws} — {reason}" for reason, ws in causes.items())
+        raise ValueError(f"walk-forward produced no usable test windows ({detail})")
+
     curve = pd.concat(curve_parts).sort_index()
     curve = curve[~curve.index.duplicated(keep="last")]
     aggregate = compute_metrics(
         curve, stitched_trades, timeframe=config.timeframe,
         start_equity=config.risk.start_equity,
     )
-    test_sharpes = [w["test_metrics"].get("sharpe", 0.0) for w in window_reports if "test_metrics" in w]
-    consistency = round(float(np.mean([s > 0 for s in test_sharpes])), 3) if test_sharpes else 0.0
+
+    returns = [w["test_metrics"].get("total_return_pct") for w in valid_windows]
+    returns = [float(r) for r in returns if r is not None]
+    positive_share = round(float(np.mean([r > 0 for r in returns])), 3) if returns else 0.0
+    median_return = round(float(np.median(returns)), 4) if returns else 0.0
+    valid_share = round(len(valid_windows) / max(1, len(window_reports)), 3)
+
+    bar_returns = curve.pct_change().dropna().to_numpy(dtype=float)
+    bootstrap_p = _block_bootstrap_p(
+        bar_returns, runs=bootstrap_runs, block=12, seed=config.validation.seed
+    )
+
+    oos_sharpe = float(aggregate.get("sharpe") or 0.0)
+    is_sharpe = float(np.mean(is_sharpes)) if is_sharpes else 0.0
+    efficiency = round(oos_sharpe / is_sharpe, 3) if is_sharpe > 0 else 0.0
+
+    checks = {
+        "enough_valid_windows": (
+            len(valid_windows) >= WF_CRITERIA["min_valid_windows"]
+            and valid_share >= WF_CRITERIA["min_valid_share"]
+        ),
+        "windows_consistent": positive_share >= WF_CRITERIA["min_positive_share"],
+        "median_window_positive": median_return > WF_CRITERIA["min_median_return_pct"],
+        "aggregate_positive": (aggregate.get("total_return_pct") or 0) > WF_CRITERIA["min_aggregate_return_pct"],
+        "mean_return_significant": bootstrap_p < WF_CRITERIA["max_bootstrap_p"],
+        "walk_forward_efficiency": efficiency >= WF_CRITERIA["min_efficiency"],
+    }
     return {
         "strategy": name,
         "windows": windows,
         "train_frac": train_frac,
         "window_reports": window_reports,
+        "valid_windows": len(valid_windows),
+        "invalid_windows": len(window_reports) - len(valid_windows),
+        "valid_share": valid_share,
         "aggregate": aggregate,
-        "oos_positive_window_share": consistency,
-        "robust": bool(consistency >= 0.6 and (aggregate.get("sharpe") or 0) > 0.5),
+        "oos_positive_window_share": positive_share,
+        "median_window_return_pct": median_return,
+        "bootstrap_p": round(bootstrap_p, 4),
+        "in_sample_sharpe": round(is_sharpe, 3),
+        "oos_sharpe": round(oos_sharpe, 3),
+        "walk_forward_efficiency": efficiency,
+        "checks": checks,
+        "criteria": dict(WF_CRITERIA),
+        "robust": bool(all(checks.values())),
         "equity": curve,
         "trades": [t.to_dict() for t in stitched_trades],
     }
+
+
+def walk_forward_verdict(
+    config: Config,
+    df: pd.DataFrame,
+    strategy_name: str | None = None,
+    *,
+    specs: Sequence[int] = (4, 6),
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Judge walk-forward at **more than one window count** and require agreement.
+
+    A four-window verdict and a six-window verdict are two different views of the
+    same history. If one passes and the other fails, the "robustness" is really a
+    choice of specification — which is just overfitting by another name. Requiring
+    both to pass is stricter than either alone and removes the temptation to pick
+    the flattering window count.
+    """
+    runs: dict[int, dict[str, Any]] = {}
+    for n in specs:
+        try:
+            runs[int(n)] = walk_forward(config, df, strategy_name, windows=int(n), **kwargs)
+        except ValueError as exc:  # not enough data at this specification
+            runs[int(n)] = {"windows": int(n), "robust": False, "checks": {}, "error": str(exc)}
+
+    primary = runs[int(specs[0])]
+    checks = {
+        f"{n}w:{name}": bool(ok)
+        for n, run in runs.items()
+        for name, ok in (run.get("checks") or {}).items()
+    }
+    robust = bool(runs) and all(bool(run.get("robust")) for run in runs.values())
+    verdict = {k: v for k, v in primary.items()}
+    verdict.update(
+        {
+            "robust": robust,
+            "checks": checks,
+            "specs": [int(n) for n in specs],
+            "by_spec": {
+                n: {
+                    "robust": bool(run.get("robust")),
+                    "valid_windows": run.get("valid_windows"),
+                    "windows": run.get("windows"),
+                    "positive_share": run.get("oos_positive_window_share"),
+                    "median_window_return_pct": run.get("median_window_return_pct"),
+                    "bootstrap_p": run.get("bootstrap_p"),
+                    "walk_forward_efficiency": run.get("walk_forward_efficiency"),
+                    "checks": run.get("checks", {}),
+                    "error": run.get("error"),
+                }
+                for n, run in runs.items()
+            },
+        }
+    )
+    return verdict
 
 
 # --------------------------------------------------------------------------- #
@@ -487,8 +703,10 @@ def validate(
     max_combos = 6 if quick else 24
 
     oos = out_of_sample(config, df, name, grid=grid, max_combos=max_combos, symbol=symbol)
-    wf = walk_forward(
-        config, df, name, windows=windows, grid=grid, max_combos=max(4, max_combos // 3), symbol=symbol
+    spec_list = (windows,) if quick else (windows, 4 if windows != 4 else 6)
+    wf = walk_forward_verdict(
+        config, df, name, specs=spec_list,
+        grid=grid, max_combos=int(config.validation.wf_max_combos), symbol=symbol,
     )
     params = oos.get("best_params") or dict(config.strategy.params)
     perm = permutation_test(config, df, name, params=params, runs=runs, symbol=symbol)
