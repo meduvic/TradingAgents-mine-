@@ -43,9 +43,12 @@ from .data import (
     DataError,
     DataSource,
     ExchangeSession,
+    attach_funding,
     generate_synthetic,
     prepare_multi_timeframe,
     read_csv,
+    read_funding_csv,
+    synthetic_funding,
     write_csv,
 )
 from .journal import Journal, JournalEntry, checklist_markdown
@@ -160,6 +163,43 @@ def _seed_price(symbol: str) -> float:
     from .data import _seed_price as sp
 
     return sp(symbol)
+
+
+def _with_funding(
+    df: pd.DataFrame,
+    cfg: Config,
+    args: argparse.Namespace,
+    source: str,
+) -> tuple[pd.DataFrame, str | None]:
+    """Attach funding features when requested, discoverable, or required."""
+    strategy = get_strategy(cfg.strategy.name, cfg.strategy.params)
+    explicit = getattr(args, "funding_csv", None)
+    path: Path | None = Path(explicit) if explicit else None
+
+    # convention: `.../BTCUSDT_1h.csv` next to `.../BTCUSDT_funding.csv`
+    if path is None:
+        csv_path = getattr(args, "csv", None)
+        if csv_path:
+            folder = Path(csv_path).parent
+            candidates = sorted(folder.glob("*funding*.csv"))
+            if candidates:
+                path = candidates[0]
+
+    lookback = int(cfg.strategy.params.get("funding_lookback_days", 30))
+    if path is not None:
+        funding = read_funding_csv(path)
+        out = attach_funding(df, funding, lookback_days=lookback)
+        return out, f"funding:{path.name} ({len(funding):,} prints)"
+    # `backtest` with no --strategy runs every registered bot, so attach funding
+    # whenever *any* of them needs it (the funding bot then runs on synthetic
+    # prints, clearly labelled as such in the report subtitle)
+    runs_all = getattr(args, "strategy", "unset") is None
+    needs_funding = ("funding" in strategy.requires) or runs_all
+    if getattr(args, "synthetic_funding", False) or needs_funding:
+        funding = synthetic_funding(df, seed=int(cfg.data.synthetic_seed))
+        out = attach_funding(df, funding, lookback_days=lookback)
+        return out, "funding:synthetic"
+    return df, None
 
 
 def _prepared(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
@@ -312,10 +352,11 @@ def cmd_strategies(args: argparse.Namespace) -> int:
             {
                 "name": name,
                 "regimes": ",".join(strategy.allowed_regimes) or "any",
+                "data": ",".join(strategy.requires) or "ohlcv",
                 "description": strategy.description,
             }
         )
-    _print_table(rows, ["name", "regimes", "description"])
+    _print_table(rows, ["name", "regimes", "data", "description"])
     return 0
 
 
@@ -323,6 +364,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     cfg = _config(args)
     symbol = args.symbol or cfg.symbols[0]
     timeframe = args.timeframe or cfg.timeframe
+    slug = symbol.replace("/", "").replace(":", "_")
+    session = None
     if args.source == "synthetic":
         df = generate_synthetic(bars=args.bars, timeframe=timeframe, seed=args.seed, start_price=_seed_price(symbol))
         label = "synthetic"
@@ -335,10 +378,25 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         )
         df = session.fetch_ohlcv_range(symbol, timeframe, bars=args.bars)
         label = cfg.exchange.id
-    out = Path(args.out or f"data/{symbol.replace('/', '').replace(':', '_')}_{timeframe}.csv")
+    out = Path(args.out or f"data/{slug}_{timeframe}.csv")
     write_csv(df, out)
     print(f"✅ {len(df):,} candles ({label}) → {out}")
     print(f"   {df.index[0]}  →  {df.index[-1]}")
+
+    if args.funding:
+        funding_path = Path(args.funding_out or out.with_name(f"{slug}_funding.csv"))
+        if args.source == "synthetic":
+            funding = synthetic_funding(df, seed=args.seed)
+        else:
+            assert session is not None
+            prints = max(100, args.bars // 8)
+            funding = session.fetch_funding_rate_history(symbol, limit=prints)
+        frame = pd.DataFrame({"timestamp": funding.index, "funding": funding.to_numpy()})
+        funding_path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_csv(funding_path, index=False)
+        apr = float(funding.mean()) * 3 * 365 * 100
+        print(f"✅ {len(funding):,} funding prints → {funding_path}")
+        print(f"   {funding.index[0]}  →  {funding.index[-1]} · متوسط APR {apr:+.2f}%")
     return 0
 
 
@@ -346,6 +404,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     cfg = _config(args)
     symbol = args.symbol or cfg.symbols[0]
     df, label = _data(cfg, args, symbol=symbol)
+    df, funding_label = _with_funding(df, cfg, args, label)
+    if funding_label:
+        label = f"{label} · {funding_label}"
     df = _prepared(df, cfg)
 
     strategies = [args.strategy] if args.strategy else available()
@@ -444,6 +505,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     cfg = _config(args)
     symbol = args.symbol or cfg.symbols[0]
     df, label = _data(cfg, args, symbol=symbol)
+    df, _ = _with_funding(df, cfg, args, label)
     opt = optimize(cfg, _prepared(df, cfg), cfg.strategy.name, max_combos=args.max_combos,
                    objective=args.objective, symbol=symbol)
     rows = []
@@ -471,6 +533,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     cfg = _config(args)
     symbol = args.symbol or cfg.symbols[0]
     df, label = _data(cfg, args, symbol=symbol)
+    df, funding_label = _with_funding(df, cfg, args, label)
+    if funding_label:
+        label = f"{label} · {funding_label}"
     df = _prepared(df, cfg)
     report = validate(cfg, df, cfg.strategy.name, symbol=symbol, quick=args.quick)
     tuned = {k: v for k, v in (report.get("best_params") or {}).items() if k in (PARAM_GRIDS.get(cfg.strategy.name) or {})}
@@ -516,6 +581,7 @@ def cmd_walkforward(args: argparse.Namespace) -> int:
     cfg = _config(args)
     symbol = args.symbol or cfg.symbols[0]
     df, label = _data(cfg, args, symbol=symbol)
+    df, _ = _with_funding(df, cfg, args, label)
     wf = walk_forward(cfg, _prepared(df, cfg), cfg.strategy.name, windows=args.windows,
                       max_combos=args.max_combos, symbol=symbol)
     rows = []
@@ -552,6 +618,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     for symbol in symbols:
         try:
             df, label = _data(cfg, args, symbol=symbol, allow_synthetic_fallback=True)
+            df, _ = _with_funding(df, cfg, args, label)
             prepared = _prepared(df, cfg)
             strategy = get_strategy(cfg.strategy.name, cfg.strategy.params)
             signals = strategy.prepare(prepared)
@@ -571,11 +638,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
                     "adx": round(float(signals["adx"].iloc[-1]), 1),
                     "rsi": round(float(signals["rsi"].iloc[-1]), 1),
                     "signal": "LONG" if last["sig_long"] else ("SHORT" if last["sig_short"] else "-"),
+                    "funding_apr": (
+                        round(float(signals["funding_apr"].iloc[-1]) * 100, 1)
+                        if "funding_apr" in signals and pd.notna(signals["funding_apr"].iloc[-1])
+                        else None
+                    ),
                 }
             )
         except Exception as exc:
             rows.append({"symbol": symbol, "regime": f"error: {str(exc)[:40]}"})
-    _print_table(rows, ["symbol", "price", "24b_quote_vol", "regime", "vol", "adx", "rsi", "signal"])
+    _print_table(
+        rows, ["symbol", "price", "24b_quote_vol", "regime", "vol", "adx", "rsi", "funding_apr", "signal"]
+    )
     return 0
 
 
@@ -677,6 +751,14 @@ def cmd_checklist(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .dashboard import serve
+
+    cfg = _config(args)
+    serve(cfg, root=Path.cwd(), host=args.host, port=args.port)
+    return 0
+
+
 def cmd_journal(args: argparse.Namespace) -> int:
     journal = Journal(Path(args.journal_dir))
     if args.export_csv:
@@ -746,6 +828,13 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--bars", type=int, default=6000, help="عدد الشموع للبيانات الاصطناعية")
             p.add_argument("--seed", type=int, default=42, help="بذرة البيانات الاصطناعية")
             p.add_argument("--refresh", action="store_true", help="تجاهل الكاش وأعد التحميل")
+            p.add_argument("--funding-csv", dest="funding_csv", help="ملف معدلات التمويل (timestamp,funding)")
+            p.add_argument(
+                "--synthetic-funding",
+                dest="synthetic_funding",
+                action="store_true",
+                help="أضف معدلات تمويل اصطناعية (للعرض فقط)",
+            )
             p.add_argument("--out", help="مسار الإخراج")
 
     p = sub.add_parser("strategies", help="اعرض الاستراتيجيات المتاحة")
@@ -753,6 +842,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("fetch", help="حمّل الشموع إلى CSV (أو ولّد بيانات اصطناعية)")
     common(p)
+    p.add_argument("--funding", action="store_true", help="اجلب أيضاً تاريخ معدلات التمويل (perp)")
+    p.add_argument("--funding-out", dest="funding_out", help="مسار ملف التمويل")
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("backtest", help="اختبار رجعي + تقرير HTML")
@@ -814,6 +905,12 @@ def build_parser() -> argparse.ArgumentParser:
     common(p, data=False)
     p.add_argument("--out", default="reports/checklist.md")
     p.set_defaults(func=cmd_checklist)
+
+    p = sub.add_parser("serve", help="لوحة مراقبة محلية (قراءة فقط)")
+    common(p, data=False)
+    p.add_argument("--host", default="0.0.0.0", help="عنوان الاستماع (0.0.0.0 للوصول من الشبكة)")
+    p.add_argument("--port", type=int, default=8787, help="المنفذ")
+    p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("journal", help="سجل البحث (تصدير CSV لـ Notion)")
     common(p, data=False)

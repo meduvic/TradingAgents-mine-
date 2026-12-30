@@ -51,6 +51,14 @@ DEFAULT_PARAMS: dict[str, float] = {
     "tp1_range_mult": 1.5,
     "tp2_range_mult": 3.0,
     "time_exit_bars": 10,
+    # funding-rate bot (perpetuals)
+    "funding_lookback_days": 30,
+    "funding_low_pct": 0.10,
+    "funding_high_pct": 0.90,
+    "funding_z_entry": 1.0,
+    "funding_exit_pct": 0.55,
+    "funding_prints_per_day": 3,
+    "funding_shorts_enabled": 0.0,
 }
 
 DEFAULT_RISK: dict[str, Any] = {

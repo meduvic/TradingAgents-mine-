@@ -115,3 +115,39 @@ def test_breakers_are_persisted_between_runs(tmp_path, cfg):
     assert (tmp_path / "state" / "breakers.json").exists()
     payload = json.loads((tmp_path / "state" / "breakers.json").read_text())
     assert payload["day_start_equity"] > 0
+
+
+def test_live_targets_mirror_the_backtest_geometry():
+    """Live must use the same take-profit rule as the backtest, or a validated
+    Sharpe is fiction."""
+    from tflow.live import plan_targets
+    from tests.helpers import ScriptedStrategy
+
+    class RTargets(ScriptedStrategy):
+        target_r = (2.0, 3.0)
+
+    class RangeTargets(ScriptedStrategy):
+        target_r = None
+
+    class NoTargets(ScriptedStrategy):
+        target_r: tuple[float, ...] = ()
+
+    # R-based: entry 100, stop 98 -> 1R = 2 -> targets 104 (half) and 106 (rest)
+    levels = plan_targets(100.0, 98.0, "long", RTargets(), tp1_fraction=0.5)
+    assert [t["label"] for t in levels] == ["tp1", "tp2"]
+    assert levels[0]["price"] == pytest.approx(104.0)
+    assert levels[1]["price"] == pytest.approx(106.0)
+    assert levels[0]["fraction"] == pytest.approx(0.5)
+    assert sum(t["fraction"] for t in levels) == pytest.approx(1.0)
+
+    # shorts mirror the sign
+    short_levels = plan_targets(100.0, 102.0, "short", RTargets(), tp1_fraction=0.5)
+    assert short_levels[0]["price"] == pytest.approx(96.0)
+
+    # no fixed target at all
+    assert plan_targets(100.0, 98.0, "long", NoTargets(), 0.5) == []
+
+    # range-based fallback uses the strategy parameters
+    range_levels = plan_targets(100.0, 98.0, "long", RangeTargets(), 0.5, width=4.0)
+    assert range_levels[0]["price"] == pytest.approx(100.0 + 4.0 * 1.5)
+    assert range_levels[1]["price"] == pytest.approx(100.0 + 4.0 * 3.0)

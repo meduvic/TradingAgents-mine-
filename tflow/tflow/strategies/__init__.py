@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from typing import Type
 
-from .base import Strategy, TradePlan
+from .base import Strategy, StrategyDataError, TradePlan
 from .breakout import BreakoutStrategy
+from .funding import FundingStrategy
 from .meanrev import MeanReversionStrategy
 from .trend import TrendStrategy
 
@@ -18,6 +19,7 @@ REGISTRY: dict[str, Type[Strategy]] = {
     BreakoutStrategy.name: BreakoutStrategy,
     TrendStrategy.name: TrendStrategy,
     MeanReversionStrategy.name: MeanReversionStrategy,
+    FundingStrategy.name: FundingStrategy,
 }
 
 
@@ -38,6 +40,8 @@ __all__ = [
     "BreakoutStrategy",
     "TrendStrategy",
     "MeanReversionStrategy",
+    "FundingStrategy",
+    "StrategyDataError",
     "REGISTRY",
     "get_strategy",
     "available",

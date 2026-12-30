@@ -21,7 +21,7 @@ from typing import Any, Iterable
 import numpy as np
 import pandas as pd
 
-from .indicators import ema
+from .indicators import ema, funding_features
 
 OHLCV = ["open", "high", "low", "close", "volume"]
 
@@ -290,6 +290,41 @@ class ExchangeSession:
         df = _rows_to_frame(out)
         return df.tail(bars)
 
+    def fetch_funding_rate_history(
+        self, symbol: str, *, limit: int = 1_000, since: int | None = None
+    ) -> pd.Series:
+        """Funding prints (8 h on most venues) as a Series, paginated forwards."""
+        client = self.client
+        out: list[dict[str, Any]] = []
+        cursor = since
+        guard = 0
+        while len(out) < limit and guard < 200:
+            guard += 1
+            try:
+                chunk = client.fetch_funding_rate_history(symbol, since=cursor, limit=1_000)
+            except Exception as exc:
+                if out:
+                    break
+                raise DataError(f"fetch_funding_rate_history failed for {symbol}: {exc}") from exc
+            if not chunk:
+                break
+            out.extend(chunk)
+            last_ts = int(chunk[-1]["timestamp"])
+            if cursor is not None and last_ts <= cursor:
+                break
+            cursor = last_ts + 1
+            if len(chunk) < 2:
+                break
+            time.sleep(client.rateLimit / 1000.0)
+        rows = [(r["timestamp"], r["fundingRate"]) for r in out if r.get("fundingRate") is not None]
+        if not rows:
+            raise DataError(f"no funding data returned for {symbol}")
+        ts = pd.to_datetime([r[0] for r in rows], unit="ms", utc=True)
+        series = pd.Series([float(r[1]) for r in rows], index=ts).sort_index()
+        series = series[~series.index.duplicated(keep="last")]
+        series.name = "funding"
+        return series.tail(limit)
+
     def fetch_last_price(self, symbol: str) -> float:
         try:
             ticker = self.client.fetch_ticker(symbol)
@@ -383,6 +418,98 @@ def _seed_price(symbol: str) -> float:
         "BTC": 42_000.0, "ETH": 2_300.0, "SOL": 95.0, "BNB": 310.0,
         "XRP": 0.55, "DOGE": 0.09, "ADA": 0.45, "AVAX": 32.0, "LINK": 14.5,
     }.get(base, 100.0)
+
+
+# --------------------------------------------------------------------------- #
+# funding rates (catalog step 24: funding bot)
+# --------------------------------------------------------------------------- #
+
+
+FUNDING_COLUMNS = ("funding", "funding_rate", "fundingRate", "rate")
+
+
+def read_funding_csv(path: str | Path) -> pd.Series:
+    """Read a funding-rate CSV into a Series indexed by UTC timestamp.
+
+    Accepts a ``timestamp`` column (ISO or epoch ms) — or Binance's raw
+    ``timestamp_ms``/``funding_rate`` pair — plus any of the usual rate names.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise DataError(f"funding CSV not found: {p}")
+    df = pd.read_csv(p)
+    ts_col = next((c for c in ("timestamp", "time", "date", "datetime", "timestamp_ms", "ts") if c in df.columns), None)
+    if ts_col is None:
+        raise DataError(f"{p}: needs a timestamp column")
+    if ts_col == "timestamp_ms" or pd.api.types.is_integer_dtype(df[ts_col]):
+        ts = pd.to_datetime(df[ts_col], unit="ms", utc=True)
+    else:
+        ts = pd.to_datetime(df[ts_col], utc=True)
+    rate_col = next((c for c in FUNDING_COLUMNS if c in df.columns), None)
+    if rate_col is None:
+        raise DataError(f"{p}: needs a funding rate column (one of {', '.join(FUNDING_COLUMNS)})")
+    series = pd.Series(df[rate_col].to_numpy(dtype=float), index=ts).sort_index()
+    series = series[~series.index.duplicated(keep="last")].dropna()
+    if series.empty:
+        raise DataError(f"{p}: no usable funding rates")
+    series.name = "funding"
+    return series
+
+
+def attach_funding(
+    bars: pd.DataFrame,
+    funding: pd.Series | pd.DataFrame,
+    *,
+    lookback_days: int = 30,
+    prints_per_day: int = 3,
+) -> pd.DataFrame:
+    """Attach funding features to price bars **without look-ahead**.
+
+    A print stamped ``T`` is known from ``T`` onwards, so bars whose open time is
+    ``>= T`` may use it; earlier bars keep the previous print. Features are
+    computed on the funding index first, then forward-filled.
+    """
+    if isinstance(funding, pd.DataFrame):
+        col = next((c for c in FUNDING_COLUMNS if c in funding.columns), None)
+        if col is None:
+            raise DataError("funding frame has no rate column")
+        series = funding[col]
+    else:
+        series = funding
+    if series.empty:
+        raise DataError("funding series is empty")
+
+    feats = funding_features(
+        series, lookback_days=lookback_days, prints_per_day=prints_per_day
+    )
+    aligned = feats.reindex(bars.index, method="ffill")
+    out = bars.copy()
+    for col in aligned.columns:
+        out[col] = aligned[col]
+    out["funding_apr"] = out["funding_apr"].ffill()
+    out.attrs["funding_prints"] = int(len(feats))
+    return out
+
+
+def synthetic_funding(
+    bars: pd.DataFrame,
+    *,
+    seed: int = 7,
+    prints_per_day: int = 3,
+    base: float = 0.0001,
+    sigma: float = 0.00035,
+) -> pd.Series:
+    """Deterministic funding series for offline demos and tests."""
+    rng = np.random.default_rng(seed)
+    step = max(1, int(24 * 60 / (prints_per_day * 60)))
+    idx = bars.index[::step]
+    # mean-reverting rate with occasional extremes (crowded positioning)
+    rates = np.zeros(len(idx))
+    shock = rng.normal(0.0, sigma, len(idx))
+    for i in range(1, len(idx)):
+        rates[i] = 0.85 * rates[i - 1] + 0.15 * base + shock[i]
+    rates[np.abs(rates) > 0.004] = np.sign(rates[np.abs(rates) > 0.004]) * 0.004
+    return pd.Series(rates, index=idx, name="funding")
 
 
 # --------------------------------------------------------------------------- #

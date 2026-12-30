@@ -216,6 +216,52 @@ def is_squeeze(bb: pd.DataFrame, kc: pd.DataFrame, lookback: int = 1) -> pd.Seri
 
 
 # --------------------------------------------------------------------------- #
+# funding rates (perpetual swaps)
+# --------------------------------------------------------------------------- #
+
+
+def funding_features(
+    funding: pd.Series,
+    *,
+    lookback_days: int = 30,
+    prints_per_day: int = 3,
+) -> pd.DataFrame:
+    """Perpetual funding-rate statistics, computed **on the funding prints**.
+
+    Funding is paid every 8 h on most venues, so a rolling window must be counted
+    in prints (3 per day), not in price bars. Features:
+
+    * ``funding``      — the raw rate per print
+    * ``funding_mean`` — mean over the lookback
+    * ``funding_z``    — z-score of the current print vs the lookback
+    * ``funding_pct``  — percentile rank inside the lookback (0..1)
+    * ``funding_apr``  — annualised carry, ``rate × prints_per_day × 365``
+
+    Compute this on the *funding series index* and then forward-fill onto bars;
+    computing it on already-filled bars would triple-count each print.
+    """
+    if not isinstance(funding, pd.Series):
+        raise TypeError("funding must be a pandas Series indexed by timestamp")
+    s = funding.astype(float).sort_index()
+    s = s[~s.index.duplicated(keep="last")]
+    window = max(int(prints_per_day), int(lookback_days * prints_per_day))
+    min_periods = max(int(prints_per_day), window // 3)
+    mean = s.rolling(window, min_periods=min_periods).mean()
+    std = s.rolling(window, min_periods=min_periods).std(ddof=0)
+    z = (s - mean) / std.replace(0.0, np.nan)
+    pct = s.rolling(window, min_periods=min_periods).rank(pct=True)
+    return pd.DataFrame(
+        {
+            "funding": s,
+            "funding_mean": mean,
+            "funding_z": z,
+            "funding_pct": pct,
+            "funding_apr": s * prints_per_day * 365.0,
+        }
+    )
+
+
+# --------------------------------------------------------------------------- #
 # feature bundle used by strategies and the backtester
 # --------------------------------------------------------------------------- #
 

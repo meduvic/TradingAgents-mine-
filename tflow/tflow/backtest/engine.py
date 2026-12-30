@@ -233,8 +233,9 @@ class Backtester:
         close_a = frame["close"].to_numpy(dtype=float)
         stop_long_a = signals["stop_long"].to_numpy(dtype=float)
         stop_short_a = signals["stop_short"].to_numpy(dtype=float)
-        sig_long_a = signals["sig_long"].fillna(False).to_numpy(dtype=bool)
-        sig_short_a = signals["sig_short"].fillna(False).to_numpy(dtype=bool)
+        # writable copies: the cooldown mutes signals per bar
+        sig_long_a = signals["sig_long"].fillna(False).to_numpy(dtype=bool).copy()
+        sig_short_a = signals["sig_short"].fillna(False).to_numpy(dtype=bool).copy()
         exit_long_a = signals["exit_long"].fillna(False).to_numpy(dtype=bool)
         exit_short_a = signals["exit_short"].fillna(False).to_numpy(dtype=bool)
         width_a = (
@@ -259,6 +260,7 @@ class Backtester:
         events: list[dict[str, Any]] = []
         breaker_events: list[BreakerEvent] = []
         halted_until: pd.Timestamp | None = None
+        cooldown_until_idx = -1
         monthly_stop = False
         trades_today = 0
         current_day = None
@@ -266,8 +268,15 @@ class Backtester:
         def record(event: str, ts: pd.Timestamp, **payload: Any) -> None:
             events.append({"ts": ts.isoformat(), "event": event, **payload})
 
-        def close_position(ts: pd.Timestamp, price: float, fraction: float, reason: str, apply_slip: bool = True) -> None:
-            nonlocal pos, cash
+        def close_position(
+            ts: pd.Timestamp,
+            price: float,
+            fraction: float,
+            reason: str,
+            apply_slip: bool = True,
+            bar_idx: int | None = None,
+        ) -> None:
+            nonlocal pos, cash, cooldown_until_idx
             assert pos is not None
             qty = pos.qty * fraction
             if qty <= 0:
@@ -307,6 +316,10 @@ class Backtester:
                     )
                 )
                 pos = None
+                if bar_idx is not None and reason.startswith("stop"):
+                    pad = int(getattr(self.strategy, "cooldown_bars", 0) or 0)
+                    if pad > 0:
+                        cooldown_until_idx = bar_idx + pad
 
         def open_position(ts: pd.Timestamp, price: float, side: str, sig_idx: int) -> None:
             nonlocal pos, cash, trades_today
@@ -322,8 +335,26 @@ class Backtester:
             fee = sizing.notional * fees_pct
             cash -= fee
             targets: list[Target] = []
+            r_unit = abs(price - sizing.stop)
+            r_levels = getattr(self.strategy, "target_r", None)
             width = float(width_a[sig_idx]) if np.isfinite(width_a[sig_idx]) else 0.0
-            if width > 0:
+            if r_levels is not None:
+                # strategy-specific levels in R; an empty tuple means "no target —
+                # let the thesis exit (funding normalisation, time stop) decide"
+                if r_levels and r_unit > 0:
+                    sgn = 1 if side == "long" else -1
+                    fracs: list[float] = []
+                    remaining = 1.0
+                    for _ in r_levels[:-1]:
+                        fracs.append(min(float(cfg.risk.tp1_fraction), remaining))
+                        remaining -= fracs[-1]
+                    fracs.append(max(remaining, 0.0))
+                    targets = [
+                        Target(price + sgn * float(r) * r_unit, fracs[k], f"tp{k + 1}")
+                        for k, r in enumerate(r_levels)
+                        if fracs[k] > 0
+                    ]
+            elif width > 0:
                 sgn = 1 if side == "long" else -1
                 t1 = width * float(self.strategy.params["tp1_range_mult"])
                 t2 = width * float(self.strategy.params["tp2_range_mult"])
@@ -340,7 +371,7 @@ class Backtester:
                 stop=sizing.stop,
                 initial_stop=sizing.stop,
                 targets=targets,
-                time_exit_bars=int(self.strategy.params["time_exit_bars"]),
+                time_exit_bars=int(self.strategy.exit_horizon()),
                 reason=str(reason),
                 entry_ts=ts,
                 entry_fee=fee,
@@ -367,6 +398,11 @@ class Backtester:
                 current_day = dates[i]
                 trades_today = 0
 
+            # ---- 0. honour the post-stop cooldown ---------------------------- #
+            if cooldown_until_idx > i:
+                sig_long_a[i] = False
+                sig_short_a[i] = False
+
             # ---- 1. fill a pending entry at this bar's open ------------------ #
             if pending_side is not None and pos is None:
                 side = pending_side
@@ -389,9 +425,9 @@ class Backtester:
                 # gap through the stop -> fill at the open (worse than the stop)
                 gapped = (o <= pos.stop) if pos.side == "long" else (o >= pos.stop)
                 if gapped:
-                    close_position(ts, o, 1.0, "stop-gap")
+                    close_position(ts, o, 1.0, "stop-gap", bar_idx=i)
                 elif (l <= pos.stop) if pos.side == "long" else (h >= pos.stop):
-                    close_position(ts, pos.stop, 1.0, "stop")
+                    close_position(ts, pos.stop, 1.0, "stop", bar_idx=i)
                 else:
                     for t in pos.targets:
                         if t.filled or pos.qty <= 1e-12:
@@ -411,6 +447,11 @@ class Backtester:
                                 else min(pos.stop, pos.entry - buffer)
                             )
                             pos.be_moved = True
+
+                if pos is None and cooldown_until_idx > i:
+                    # stopped out this bar: any entry armed earlier is void
+                    pending_side = None
+                    pending_idx = None
 
                 if pos is not None:
                     strat_exit = bool(exit_long_a[i] if pos.side == "long" else exit_short_a[i])
@@ -443,7 +484,7 @@ class Backtester:
                         equity_values[i] = cash
 
             # ---- 5. new signal at the close --------------------------------- #
-            if pos is None and not monthly_stop and i < len(frame) - 1:
+            if pos is None and not monthly_stop and i < len(frame) - 1 and cooldown_until_idx <= i:
                 can_trade = halted_until is None or ts >= halted_until
                 regime_ok = self.strategy.regime_ok(str(regime_a[i]))
                 if can_trade and regime_ok and trades_today < cfg.risk.max_daily_trades:

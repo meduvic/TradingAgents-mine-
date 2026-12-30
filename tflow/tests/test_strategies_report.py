@@ -5,10 +5,10 @@ import pandas as pd
 import pytest
 
 from tflow.backtest.engine import run_backtest
-from tflow.data import generate_synthetic, prepare_multi_timeframe
+from tflow.data import attach_funding, generate_synthetic, prepare_multi_timeframe, synthetic_funding
 from tflow.journal import Journal, JournalEntry
 from tflow.report import svg_equity_curve, write_report
-from tflow.strategies import REGISTRY, available, get_strategy
+from tflow.strategies import REGISTRY, StrategyDataError, available, get_strategy
 
 
 @pytest.fixture()
@@ -17,17 +17,23 @@ def prepared() -> pd.DataFrame:
     return prepare_multi_timeframe(df, higher_timeframe="4h")
 
 
+@pytest.fixture()
+def prepared_with_funding(prepared: pd.DataFrame) -> pd.DataFrame:
+    return attach_funding(prepared, synthetic_funding(prepared, seed=3))
+
+
 def test_registry_lists_all_strategies():
-    assert set(available()) == {"breakout", "trend", "meanrev"}
+    assert set(available()) == {"breakout", "trend", "meanrev", "funding"}
     assert all(cls.name in REGISTRY for cls in REGISTRY.values())
     with pytest.raises(KeyError):
         get_strategy("does-not-exist")
 
 
-def test_each_strategy_emits_well_formed_signals(prepared):
+def test_each_strategy_emits_well_formed_signals(prepared, prepared_with_funding):
+    frames = {"funding": prepared_with_funding}
     for name in available():
         strategy = get_strategy(name)
-        out = strategy.prepare(prepared)
+        out = strategy.prepare(frames.get(name, prepared))
         for col in ("sig_long", "sig_short", "exit_long", "exit_short", "stop_long", "stop_short"):
             assert col in out.columns, (name, col)
         assert out["sig_long"].dtype == bool and out["sig_short"].dtype == bool
@@ -41,6 +47,30 @@ def test_each_strategy_emits_well_formed_signals(prepared):
             assert (shorts["stop_short"] > shorts["close"]).all()
 
 
+def test_funding_strategy_requires_funding_data(prepared):
+    with pytest.raises(StrategyDataError, match="funding"):
+        get_strategy("funding").prepare(prepared)
+
+
+def test_funding_strategy_trades_extremes(prepared_with_funding):
+    out = get_strategy("funding").prepare(prepared_with_funding)
+    signals = int(out["sig_long"].sum() + out["sig_short"].sum())
+    assert signals > 0
+    long_rows = out[out["sig_long"]]
+    assert (long_rows["funding_pct"] <= 0.10 + 1e-9).all()
+    assert (long_rows["funding_z"] <= -1.0 + 1e-9).all()
+    assert (long_rows["rsi"] > 30.0).all()  # never buy the free-fall
+
+
+def test_funding_strategy_is_long_only_by_default(prepared_with_funding, cfg):
+    out = get_strategy("funding").prepare(prepared_with_funding)
+    assert not out["sig_short"].any()
+    # the short leg exists as a hypothesis, behind an explicit switch
+    params = dict(cfg.strategy.params, funding_shorts_enabled=1.0)
+    with_shorts = get_strategy("funding", params).prepare(prepared_with_funding)
+    assert with_shorts["sig_short"].sum() >= 0
+
+
 def test_regime_gating_is_respected():
     assert "chop" in get_strategy("meanrev").allowed_regimes
     assert "chop" not in get_strategy("trend").allowed_regimes
@@ -49,9 +79,10 @@ def test_regime_gating_is_respected():
     assert get_strategy("breakout").regime_ok("bull")
 
 
-def test_strategy_backtests_are_consistent(prepared, cfg):
+def test_strategy_backtests_are_consistent(prepared, prepared_with_funding, cfg):
+    frames = {"funding": prepared_with_funding}
     for name in available():
-        res = run_backtest(cfg, prepared, get_strategy(name))
+        res = run_backtest(cfg, frames.get(name, prepared), get_strategy(name))
         assert res.metrics["num_trades"] >= 0
         assert len(res.equity) > 0
         assert res.equity.iloc[-1] > 0

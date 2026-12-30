@@ -220,3 +220,76 @@ def test_scorecard_rejects_a_bad_result():
     }
     sc = scorecard(metrics)
     assert sc["verdict"] == "fail" and sc["passed"] <= 1
+
+
+# --------------------------------------------------------------------------- #
+# strategy-declared risk geometry: R-based targets and post-stop cooldown
+# --------------------------------------------------------------------------- #
+def _run(cfg, frame, strategy):
+    from tflow.backtest.engine import run_backtest
+
+    return run_backtest(cfg, frame, strategy)
+
+
+def test_target_r_replaces_range_targets(cfg):
+    from tests.helpers import ScriptedStrategy, make_frame
+
+    class RTargets(ScriptedStrategy):
+        target_r = (2.0, 4.0)  # R = 2.0 (stop distance below)
+
+    # signal at 30 (close 100) -> fill at 31's open (101); stop = 100 - 2 = 98,
+    # so 1R = 3 and tp1 = 101 + 2R = 107, which the 109 bar reaches
+    closes = [100.0] * 30 + [100.0, 101.0, 105.0, 109.0] + [109.0] * 10
+    frame = make_frame(closes)
+    res = _run(cfg, frame, RTargets(long_at=(30,), stop_distance=2.0))
+    exits = [e for e in res.events if e["event"] == "exit"]
+    assert [e["reason"] for e in exits][0] == "tp1"
+    assert exits[0]["price"] == pytest.approx(107.0, rel=1e-6)  # 2R above the 101 fill
+    assert exits[0]["qty"] == pytest.approx(16.6667, rel=1e-3)  # half the position
+
+
+def test_empty_target_r_means_no_fixed_profit_target(cfg):
+    from tests.helpers import ScriptedStrategy, make_frame
+
+    class NoTargets(ScriptedStrategy):
+        target_r: tuple[float, ...] = ()
+        time_exit_bars = 3
+
+    closes = [100.0] * 30 + [100.0] + [110.0] * 10
+    frame = make_frame(closes)
+    res = _run(cfg, frame, NoTargets(long_at=(31,), stop_distance=2.0))
+    assert res.trades, "the scripted long should have been filled"
+    assert not [e for e in res.events if e["event"] == "exit" and e["reason"].startswith("tp")]
+    assert res.trades[0].exit_reason == "time"
+
+
+def test_cooldown_blocks_reentry_after_a_stop(cfg):
+    from tests.helpers import ScriptedStrategy, make_frame
+
+    class Cooling(ScriptedStrategy):
+        cooldown_bars = 8
+
+    closes = [100.0 - 0.5 * i for i in range(90)]
+    frame = make_frame(closes)
+    signals = tuple(range(31, 85))
+    res = _run(cfg, frame, Cooling(long_at=signals, stop_distance=1.0))
+    stops = [t for t in res.trades if t.exit_reason.startswith("stop")]
+    assert stops, "a falling market must stop the scripted long out"
+    entries = [frame.index.get_loc(t.entry_ts) for t in res.trades]
+    exits = [frame.index.get_loc(t.exit_ts) for t in res.trades]
+    for prev_exit, next_entry in zip(exits, entries[1:]):
+        assert next_entry - prev_exit >= Cooling.cooldown_bars
+
+
+def test_no_cooldown_allows_immediate_reentry(cfg):
+    from tests.helpers import ScriptedStrategy, make_frame
+
+    closes = [100.0 - 0.5 * i for i in range(90)]
+    frame = make_frame(closes)
+    res = _run(cfg, frame, ScriptedStrategy(long_at=tuple(range(31, 85)), stop_distance=1.0))
+    assert len(res.trades) > 1
+    gaps = [
+        frame.index.get_loc(t.entry_ts) - frame.index.get_loc(p.exit_ts)
+        for p, t in zip(res.trades, res.trades[1:])
+    ]
+    assert min(gaps) <= 1

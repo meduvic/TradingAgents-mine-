@@ -45,6 +45,10 @@ class TradePlan:
         return self.entry * self.qty
 
 
+class StrategyDataError(ValueError):
+    """Raised when a strategy needs a data column the frame does not carry."""
+
+
 class Strategy(ABC):
     """Base class for all strategies."""
 
@@ -52,6 +56,24 @@ class Strategy(ABC):
     description: ClassVar[str] = ""
     #: regimes this strategy is allowed to trade in (empty = any)
     allowed_regimes: ClassVar[tuple[str, ...]] = ()
+    #: extra data columns beyond OHLCV that ``prepare`` needs
+    requires: ClassVar[tuple[str, ...]] = ()
+    #: force-exit horizon in bars; ``None`` -> use params["time_exit_bars"].
+    #: A carry/positioning thesis lives for days, a breakout for hours.
+    time_exit_bars: ClassVar[int | None] = None
+    #: take-profit levels in R multiples; when set they replace the range-based
+    #: targets. ``None`` -> params["tp1_range_mult"] / ["tp2_range_mult"].
+    target_r: ClassVar[tuple[float, ...] | None] = None
+    #: bars to wait after a stop-out before taking a new signal (0 = immediate).
+    #: Stops in a cascade come in clusters; re-entering every bar is how a bot
+    #: bleeds. A cooldown is cheaper than a smarter entry.
+    cooldown_bars: ClassVar[int] = 0
+
+    def exit_horizon(self) -> int:
+        """Bars after which the engine force-closes a position."""
+        if self.time_exit_bars is not None:
+            return int(self.time_exit_bars)
+        return int(self.params["time_exit_bars"])
 
     def __init__(self, params: dict[str, float] | None = None) -> None:
         merged = dict(DEFAULT_PARAMS)
