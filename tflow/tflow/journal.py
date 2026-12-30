@@ -9,12 +9,18 @@ what you read when you ask *"why did I believe this worked?"* three months later
 from __future__ import annotations
 
 import json
+import os
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 from .config import Config
+
+NOTION_API = "https://api.notion.com/v1"
+NOTION_VERSION = "2022-06-28"
 
 
 @dataclass
@@ -90,6 +96,108 @@ class Journal:
                 except json.JSONDecodeError:
                     continue
         return out
+
+    # -- Notion (catalog step 5: the research DB lives with the team) -------- #
+
+    def notion_payload(self, record: dict[str, Any], database_id: str) -> dict[str, Any]:
+        """Map one journal record onto Notion database properties.
+
+        Property names are the ones `docs/notion-setup.md` creates; unknown
+        properties would make the API reject the page, so the mapping is fixed
+        rather than configurable.
+        """
+        metrics = record.get("metrics") or {}
+
+        def rich(text: Any) -> dict[str, Any]:
+            return {"rich_text": [{"type": "text", "text": {"content": str(text)[:1900]}}]}
+
+        def number(value: Any) -> dict[str, Any] | None:
+            try:
+                return {"number": float(value)}
+            except (TypeError, ValueError):
+                return None
+
+        props: dict[str, Any] = {
+            "Name": {
+                "title": [
+                    {
+                        "type": "text",
+                        "text": {
+                            "content": f"{record.get('strategy', '?')} · {record.get('symbol', '?')} · "
+                            f"{record.get('stage', '?')}"
+                        },
+                    }
+                ]
+            },
+            "Stage": {"select": {"name": str(record.get("stage") or "research")}},
+            "Strategy": rich(record.get("strategy", "")),
+            "Symbol": rich(record.get("symbol", "")),
+            "Timeframe": rich(record.get("timeframe", "")),
+            "Verdict": rich(record.get("verdict", "")),
+            "Notes": rich(record.get("notes", "")),
+            "Source": rich(record.get("source", "")),
+            "Date": {"date": {"start": str(record.get("ts", ""))[:19] or None}},
+        }
+        for prop, key in (
+            ("Return %", "total_return_pct"),
+            ("Sharpe", "sharpe"),
+            ("Max DD %", "max_drawdown_pct"),
+            ("Trades", "num_trades"),
+        ):
+            value = number(metrics.get(key))
+            if value is not None:
+                props[prop] = value
+        return {
+            "parent": {"database_id": database_id},
+            "properties": props,
+        }
+
+    def push_notion(
+        self,
+        token: str | None = None,
+        database_id: str | None = None,
+        *,
+        limit: int | None = None,
+        timeout: int = 20,
+    ) -> dict[str, Any]:
+        """Push journal entries into a Notion database (one page per entry).
+
+        Credentials come from ``TFLOW_NOTION_TOKEN`` / ``TFLOW_NOTION_DB`` so the
+        secret never lands in a config file that gets committed. Failures are
+        reported per entry instead of aborting the whole batch: one bad row must
+        not block the research log.
+        """
+        token = token or os.getenv("TFLOW_NOTION_TOKEN")
+        database_id = database_id or os.getenv("TFLOW_NOTION_DB")
+        if not token or not database_id:
+            raise ValueError("Notion sync needs TFLOW_NOTION_TOKEN and TFLOW_NOTION_DB")
+
+        rows = self.entries()
+        if limit:
+            rows = rows[-limit:]
+        sent, failed = 0, []
+        for row in rows:
+            body = json.dumps(self.notion_payload(row, database_id)).encode("utf-8")
+            request = urllib.request.Request(
+                f"{NOTION_API}/pages",
+                data=body,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Notion-Version": NOTION_VERSION,
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310
+                    resp.read()
+                sent += 1
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+                failed.append({"ts": row.get("ts"), "error": f"{exc.code} {detail}"})
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                failed.append({"ts": row.get("ts"), "error": str(exc)[:200]})
+        return {"sent": sent, "failed": failed, "total": len(rows)}
 
     def to_csv(self, path: str | Path | None = None) -> Path:
         """Flat CSV for a Notion / spreadsheet import (one row per experiment)."""

@@ -3,6 +3,8 @@ Description=TFlow trading bot (paper/live)
 Documentation=file:///opt/tflow/README.md
 After=network-online.target
 Wants=network-online.target
+# a bot that dies silently is worse than one that loses: announce the failure
+OnFailure=tflow-alert@%n.service
 
 [Service]
 Type=simple

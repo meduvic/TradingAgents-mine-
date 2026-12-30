@@ -44,13 +44,16 @@ from .data import (
     DataSource,
     ExchangeSession,
     attach_funding,
+    attach_liquidations,
     generate_synthetic,
     infer_timeframe,
     prepare_multi_timeframe,
     read_csv,
     read_funding_csv,
+    read_liquidations_csv,
     resample_ohlcv,
     synthetic_funding,
+    synthetic_liquidations,
     write_csv,
 )
 from .journal import Journal, JournalEntry, checklist_markdown
@@ -171,6 +174,29 @@ def _seed_price(symbol: str) -> float:
     from .data import _seed_price as sp
 
     return sp(symbol)
+
+
+def _with_liquidations(
+    df: pd.DataFrame, args: argparse.Namespace
+) -> tuple[pd.DataFrame, str | None]:
+    """Attach liquidation pressure from a CSV or synthetic bursts (step 1)."""
+    explicit = getattr(args, "liquidations_csv", None)
+    path: Path | None = None
+    if explicit:
+        path = Path(explicit)
+    else:
+        csv_path = getattr(args, "csv", None)
+        if csv_path:
+            candidates = sorted(Path(csv_path).parent.glob("*liquid*.csv"))
+            if candidates:
+                path = candidates[0]
+    if path is not None:
+        series = read_liquidations_csv(path)
+        return attach_liquidations(df, series), f"liquidations:{path.name} ({len(series):,})"
+    if getattr(args, "synthetic_liquidations", False):
+        series = synthetic_liquidations(df)
+        return attach_liquidations(df, series), "liquidations:synthetic"
+    return df, None
 
 
 def _with_funding(
@@ -394,6 +420,19 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     print(f"✅ {len(df):,} candles ({label}) → {out}")
     print(f"   {df.index[0]}  →  {df.index[-1]}")
 
+    if args.liquidations:
+        liq_path = Path(args.liquidations_out or out.with_name(f"{slug}_liquidations.csv"))
+        if args.source == "synthetic":
+            liq = synthetic_liquidations(df, seed=args.seed)
+        else:
+            assert session is not None
+            liq = session.fetch_liquidations(symbol, limit=max(100, args.bars))
+        frame = pd.DataFrame({"timestamp": liq.index, "liquidations": liq.to_numpy()})
+        liq_path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_csv(liq_path, index=False)
+        print(f"✅ {len(liq):,} liquidation prints → {liq_path}")
+        print(f"   {liq.index[0]}  →  {liq.index[-1]} · الوسيط ${liq.median():,.0f}")
+
     if args.funding:
         funding_path = Path(args.funding_out or out.with_name(f"{slug}_funding.csv"))
         if args.source == "synthetic":
@@ -418,6 +457,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     df, funding_label = _with_funding(df, cfg, args, label)
     if funding_label:
         label = f"{label} · {funding_label}"
+    df, liq_label = _with_liquidations(df, args)
+    if liq_label:
+        label = f"{label} · {liq_label}"
     df = _prepared(df, cfg)
 
     strategies = [args.strategy] if args.strategy else available()
@@ -547,6 +589,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     df, funding_label = _with_funding(df, cfg, args, label)
     if funding_label:
         label = f"{label} · {funding_label}"
+    df, liq_label = _with_liquidations(df, args)
+    if liq_label:
+        label = f"{label} · {liq_label}"
     df = _prepared(df, cfg)
     report = validate(cfg, df, cfg.strategy.name, symbol=symbol, quick=args.quick)
     tuned = {k: v for k, v in (report.get("best_params") or {}).items() if k in (PARAM_GRIDS.get(cfg.strategy.name) or {})}
@@ -713,6 +758,55 @@ def cmd_live(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_notify(args: argparse.Namespace) -> int:
+    """Send an alert from outside the bot (systemd OnFailure, cron heartbeat).
+
+    A bot that dies silently is worse than a bot that loses money: you find out
+    weeks later. `tflow notify` is the one-line hook systemd needs.
+    """
+    from .alerts import Notifier, format_status
+
+    cfg = _config(args)
+    notifier = Notifier(
+        cfg.alerts.telegram_token_env, cfg.alerts.telegram_chat_env, cfg.alerts.enabled
+    )
+    if args.heartbeat:
+        state_dir = Path(cfg.live.state_dir)
+        bots = []
+        for path in sorted(state_dir.glob("live-*.json")):
+            try:
+                bots.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                continue
+        payload = {
+            "kill_switch": is_halted(state_dir),
+            "bots": [
+                {
+                    "symbol": b.get("symbol"),
+                    "equity": b.get("equity"),
+                    "in_position": b.get("position") is not None,
+                    "last_bar": b.get("last_bar_ts"),
+                }
+                for b in bots
+            ],
+        }
+        title = "نبضة دورية — tflow"
+        body = format_status(payload)
+        level = "info"
+    else:
+        title = args.title or "تنبيه tflow"
+        body = args.body or ""
+        level = args.level
+
+    if not notifier.configured:
+        print("⚠️  تلغرام غير مهيأ (TFLOW_TELEGRAM_TOKEN/CHAT) — لم يُرسل شيء.")
+        print(f"   كان سيُرسل: [{level}] {title}\n   {body[:300]}")
+        return 0
+    ok = notifier.send(level, title, body, dry_run=cfg.live.dry_run)
+    print(("✅ أُرسل التنبيه." if ok else "✗ فشل إرسال التنبيه — راجع السجلات."))
+    return 0 if ok else 2
+
+
 def cmd_portfolio(args: argparse.Namespace) -> int:
     """Shared risk budget across every bot on this account (catalog step 24)."""
     from .portfolio import PortfolioConfig, PortfolioGuard
@@ -815,6 +909,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_journal(args: argparse.Namespace) -> int:
     journal = Journal(Path(args.journal_dir))
+    if getattr(args, "push_notion", False):
+        try:
+            result = journal.push_notion()
+        except ValueError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 2
+        print(f"✅ Notion: أُرسل {result['sent']} من {result['total']}")
+        for row in result["failed"][:5]:
+            print(f"   ✗ {row['ts']}: {row['error']}", file=sys.stderr)
+        return 0 if not result["failed"] else 1
     if args.export_csv:
         path = journal.to_csv()
         print(f"✅ {path}")
@@ -930,6 +1034,17 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="أضف معدلات تمويل اصطناعية (للعرض فقط)",
             )
+            p.add_argument(
+                "--liquidations-csv",
+                dest="liquidations_csv",
+                help="ملف تصفيات (timestamp,liquidations)",
+            )
+            p.add_argument(
+                "--synthetic-liquidations",
+                dest="synthetic_liquidations",
+                action="store_true",
+                help="أضف تصفيات اصطناعية (للعرض فقط)",
+            )
             p.add_argument("--out", help="مسار الإخراج")
 
     p = sub.add_parser("strategies", help="اعرض الاستراتيجيات المتاحة")
@@ -939,6 +1054,8 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--funding", action="store_true", help="اجلب أيضاً تاريخ معدلات التمويل (perp)")
     p.add_argument("--funding-out", dest="funding_out", help="مسار ملف التمويل")
+    p.add_argument("--liquidations", action="store_true", help="اجلب أيضاً التصفيات (إن دعمتها المنصة)")
+    p.add_argument("--liquidations-out", dest="liquidations_out", help="مسار ملف التصفيات")
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("backtest", help="اختبار رجعي + تقرير HTML")
@@ -978,6 +1095,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--i-understand-live-trading", dest="i_understand_live_trading", action="store_true")
     p.set_defaults(func=cmd_live)
 
+    p = sub.add_parser("notify", help="أرسل تنبيهاً (systemd OnFailure / نبضة دورية)")
+    common(p, data=False)
+    p.add_argument("--level", default="error", choices=["info", "warning", "error", "trade"])
+    p.add_argument("--title", help="عنوان التنبيه")
+    p.add_argument("--body", help="نص التنبيه")
+    p.add_argument("--heartbeat", action="store_true", help="أرسل ملخص الحالة بدل نص حر")
+    p.set_defaults(func=cmd_notify)
+
     p = sub.add_parser("portfolio", help="مخاطرة المحفظة المشتركة بين كل البوتات")
     common(p, data=False)
     p.add_argument("--json", action="store_true")
@@ -1016,6 +1141,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("journal", help="سجل البحث (تصدير CSV لـ Notion)")
     common(p, data=False)
     p.add_argument("--export-csv", dest="export_csv", action="store_true")
+    p.add_argument(
+        "--push-notion",
+        dest="push_notion",
+        action="store_true",
+        help="أرسل كل التجارب إلى قاعدة Notion (TFLOW_NOTION_TOKEN + TFLOW_NOTION_DB)",
+    )
     p.set_defaults(func=cmd_journal)
 
     p = sub.add_parser("doctor", help="فحص البيئة والأمان")

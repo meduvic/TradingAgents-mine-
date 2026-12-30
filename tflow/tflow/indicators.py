@@ -262,6 +262,52 @@ def funding_features(
 
 
 # --------------------------------------------------------------------------- #
+# liquidations (catalog step 1)
+# --------------------------------------------------------------------------- #
+
+
+def liquidation_features(
+    liquidations: pd.Series,
+    *,
+    window: int = 24,
+    min_periods: int | None = None,
+    baseline: int = 168,
+) -> pd.DataFrame:
+    """Rolling liquidation pressure, computed **on the liquidation prints**.
+
+    ``liquidations`` is a USD-notional series (one row per burst or per hour).
+    Output columns:
+
+    * ``liquidations``      — the raw print
+    * ``liq_sum``           — rolling sum over ``window`` prints (pressure)
+    * ``liq_z``             — z-score of that sum vs a longer ``baseline`` window
+    * ``liq_ratio``         — sum / baseline mean (>1 = more forced selling/buying
+      than usual)
+
+    Compute this on the print index and forward-fill onto bars later; calculating
+    it after filling would count an empty hour as a real zero.
+    """
+    if not isinstance(liquidations, pd.Series):
+        raise TypeError("liquidations must be a pandas Series indexed by timestamp")
+    s = liquidations.astype(float).sort_index()
+    s = s[~s.index.duplicated(keep="last")].dropna()
+    window = max(1, int(window))
+    min_periods = int(min_periods or max(1, window // 2))
+    roll = s.rolling(window, min_periods=min_periods).sum()
+    base = roll.rolling(max(baseline, window), min_periods=max(window, baseline // 4))
+    mean = base.mean()
+    std = base.std(ddof=0)
+    return pd.DataFrame(
+        {
+            "liquidations": s,
+            "liq_sum": roll,
+            "liq_z": (roll - mean) / std.replace(0.0, np.nan),
+            "liq_ratio": roll / mean.replace(0.0, np.nan),
+        }
+    )
+
+
+# --------------------------------------------------------------------------- #
 # feature bundle used by strategies and the backtester
 # --------------------------------------------------------------------------- #
 

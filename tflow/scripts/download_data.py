@@ -49,8 +49,14 @@ PRICE_SHA256 = "0876183cf3d243151bda723455767e368d8df7aa7c843d72e88aef933a54c6e3
 # GitHub Contents API with the raw media type: works where raw.githubusercontent.com
 # is blocked (it is on many corporate/CI networks) and never rate-limits as hard.
 SOURCES = {
+    # BTC: hourly, 2017-08 → 2026-09 (the series this repo validated)
     "price": ("KevinZorro", "trading", "datasets/binance/BTCUSDT-1h.csv.gz"),
     "funding": ("olaxbt", "ai-market-maker", "data/derivatives/funding_BTCUSDT.csv"),
+    # ETH: daily, 2021-01 → 2026-07 — the only multi-year public ETH series that
+    # survives the "is it long enough to validate?" test. Daily is *not* the
+    # deployment timeframe; it is the cross-asset check.
+    "eth_price": ("olaxbt", "ai-market-maker", "data/ohlcv/ETH_USDT_1d.csv"),
+    "eth_funding": ("olaxbt", "ai-market-maker", "data/derivatives/funding_ETHUSDT.csv"),
 }
 
 PRICE_COLS = ["timestamp", "open", "high", "low", "close", "volume"]
@@ -148,11 +154,57 @@ def fetch_funding(out_dir: Path) -> Path:
     return target
 
 
+def fetch_eth(out_dir: Path) -> tuple[Path, Path]:
+    owner, repo, path = SOURCES["eth_price"]
+    print(f"↓ github.com/{owner}/{repo} :: {path}")
+    raw = _github_blob(owner, repo, path)
+
+    import pandas as pd
+
+    df = pd.read_csv(io.BytesIO(raw))
+    ts = pd.to_datetime(df["timestamp_ms"], unit="ms", utc=True)
+    clean = (
+        pd.DataFrame(
+            {
+                "timestamp": ts,
+                "open": df["open"].astype(float),
+                "high": df["high"].astype(float),
+                "low": df["low"].astype(float),
+                "close": df["close"].astype(float),
+                "volume": df["volume"].astype(float),
+            }
+        )
+        .dropna()
+        .drop_duplicates("timestamp")
+        .sort_values("timestamp")
+    )
+    price_path = out_dir / "ETHUSDT_1d.csv"
+    clean.to_csv(price_path, index=False)
+    print(f"✓ {len(clean):,} bars → {price_path}")
+    print(f"  {clean['timestamp'].iloc[0]} → {clean['timestamp'].iloc[-1]} (daily)")
+
+    owner, repo, path = SOURCES["eth_funding"]
+    print(f"↓ github.com/{owner}/{repo} :: {path}")
+    fraw = pd.read_csv(io.BytesIO(_github_blob(owner, repo, path)))
+    fts = pd.to_datetime(fraw["timestamp_ms"], unit="ms", utc=True).dt.floor("s")
+    fund = (
+        pd.DataFrame({"timestamp": fts, "funding": fraw["funding_rate"].astype(float)})
+        .dropna()
+        .drop_duplicates("timestamp")
+        .sort_values("timestamp")
+    )
+    funding_path = out_dir / "ETHUSDT_funding.csv"
+    fund.to_csv(funding_path, index=False)
+    print(f"✓ {len(fund):,} funding prints → {funding_path}")
+    return price_path, funding_path
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Download the real BTCUSDT research datasets")
     ap.add_argument("--out", default="data", help="target directory (default: data/)")
     ap.add_argument("--price-only", action="store_true")
     ap.add_argument("--funding-only", action="store_true")
+    ap.add_argument("--eth", action="store_true", help="also fetch ETHUSDT daily + ETH funding (cross-asset)")
     args = ap.parse_args(argv)
 
     out_dir = Path(args.out)
@@ -162,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
             fetch_price(out_dir)
         if not args.price_only:
             fetch_funding(out_dir)
+        if args.eth:
+            fetch_eth(out_dir)
     except urllib.error.URLError as exc:
         print(f"✗ network error: {exc}", file=sys.stderr)
         return 1

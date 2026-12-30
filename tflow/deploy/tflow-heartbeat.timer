@@ -1,0 +1,10 @@
+[Unit]
+Description=Send the TFlow heartbeat twice a day
+
+[Timer]
+OnCalendar=*-*-* 00,12:05:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

@@ -34,6 +34,10 @@
 - [ ] مفتاح الإيقاف مُجرَّب: `tflow halt` ثم `tflow status` ثم `tflow resume`.
 - [ ] تنبيهات تلغرام تصل فعلاً (جرّب رسالة اختبار).
 - [ ] الخادم: مستخدم غير جذري، `timedatectl` متزامن، `systemd` يعيد التشغيل.
+- [ ] **التنبيه مُختبَر**: `systemctl start tflow-alert@tflow.service` يصل منه إشعار فعلي إلى تلغرام.
+- [ ] **النبضة تعمل**: `systemctl list-timers tflow-heartbeat.timer` يُظهر التشغيل القادم، و`/var/lib/tflow/heartbeat.log` يتغيّر.
+- [ ] **Notion** (إن استُخدم): `tflow journal --push-notion` أدخل صفاً واحداً فعلياً في القاعدة.
+- [ ] **التصفية** (إن استُخدمت): `tflow fetch --liquidations --liquidations-out ...` كتب ملفاً غير فارغ.
 - [ ] السجلات تُقرأ يومياً: `logs/decisions-YYYY-MM-DD.jsonl`.
 
 ## هـ. التحول إلى الحقيقي

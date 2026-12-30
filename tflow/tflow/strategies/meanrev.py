@@ -58,6 +58,14 @@ class MeanReversionStrategy(Strategy):
             & (out["rsi"] >= float(p["rsi_overbought"]))
             & (out["close"] < out["range_high"] * 1.06)
         )
+        # liquidation filter (catalog step 1): buying the dip *inside* a forced
+        # deleveraging is how a mean-reversion bot dies. Applied only when the
+        # data carries liquidations; otherwise behaviour is unchanged.
+        if "liq_z" in out:
+            calm = out["liq_z"].fillna(0.0) < 3.0
+            long_cond = long_cond & calm
+            short_cond = short_cond & calm
+
         out["sig_long"] = long_cond.fillna(False)
         out["sig_short"] = short_cond.fillna(False)
 
