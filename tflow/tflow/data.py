@@ -21,7 +21,7 @@ from typing import Any, Iterable
 import numpy as np
 import pandas as pd
 
-from .indicators import ema, funding_features
+from .indicators import ema, funding_features, liquidation_features
 
 OHLCV = ["open", "high", "low", "close", "volume"]
 
@@ -325,6 +325,48 @@ class ExchangeSession:
         series.name = "funding"
         return series.tail(limit)
 
+    def fetch_liquidations(self, symbol: str, *, limit: int = 1_000) -> pd.Series:
+        """Recent forced-liquidation prints, if the venue exposes them.
+
+        ccxt only implements ``fetch_liquidations`` on a handful of venues
+        (Binance USD-M among them); elsewhere this raises :class:`DataError`
+        with a message that says so instead of returning an empty series that
+        looks like "no liquidations happened".
+        """
+        client = self.client
+        fetch = getattr(client, "fetch_liquidations", None)
+        if fetch is None:
+            raise DataError(
+                f"{client.id} does not expose liquidations through ccxt — supply a CSV instead"
+            )
+        try:
+            rows = fetch(symbol, limit=limit)
+        except Exception as exc:
+            raise DataError(f"fetch_liquidations failed for {symbol} on {client.id}: {exc}") from exc
+        if not rows:
+            raise DataError(f"{client.id} returned no liquidation rows for {symbol}")
+        parsed = []
+        for row in rows:
+            ts = row.get("timestamp")
+            info = row.get("info") or {}
+            value = (
+                row.get("quoteValue")
+                or row.get("price") and row.get("amount") and float(row["price"]) * float(row["amount"])
+                or info.get("ap")
+                and info.get("z")
+                and float(info["ap"]) * float(info["z"])
+            )
+            if ts is None or value is None:
+                continue
+            parsed.append((ts, float(value)))
+        if not parsed:
+            raise DataError(f"could not parse liquidation rows for {symbol}")
+        ts_index = pd.to_datetime([r[0] for r in parsed], unit="ms", utc=True)
+        series = pd.Series([r[1] for r in parsed], index=ts_index).sort_index()
+        series = series[~series.index.duplicated(keep="last")]
+        series.name = "liquidations"
+        return series
+
     def fetch_last_price(self, symbol: str) -> float:
         try:
             ticker = self.client.fetch_ticker(symbol)
@@ -489,6 +531,92 @@ def attach_funding(
     out["funding_apr"] = out["funding_apr"].ffill()
     out.attrs["funding_prints"] = int(len(feats))
     return out
+
+
+LIQUIDATION_COLUMNS = (
+    "liquidations",
+    "liquidation_usd",
+    "notional",
+    "size",
+    "value",
+)
+
+
+def read_liquidations_csv(path: str | Path) -> pd.Series:
+    """Liquidation notional per print, indexed by UTC timestamp.
+
+    Accepts a ``timestamp``/``timestamp_ms`` column plus any of
+    ``liquidations``/``liquidation_usd``/``notional``/``long_liquidations``.
+    A file with separate long/short columns is summed: for a *risk filter* the
+    side of the burst matters less than its size.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise DataError(f"liquidations CSV not found: {p}")
+    df = pd.read_csv(p)
+    ts_col = next((c for c in ("timestamp", "time", "datetime", "timestamp_ms", "ts") if c in df.columns), None)
+    if ts_col is None:
+        raise DataError(f"{p}: needs a timestamp column")
+    if ts_col == "timestamp_ms" or pd.api.types.is_integer_dtype(df[ts_col]):
+        ts = pd.to_datetime(df[ts_col], unit="ms", utc=True)
+    else:
+        ts = pd.to_datetime(df[ts_col], utc=True)
+
+    if {"long_liquidations", "short_liquidations"} <= set(df.columns):
+        # side-split files: for a risk filter the total burst matters more than
+        # which side got liquidated
+        values = df["long_liquidations"].astype(float) + df["short_liquidations"].astype(float)
+    else:
+        value_col = next((c for c in LIQUIDATION_COLUMNS if c in df.columns), None)
+        if value_col is None:
+            raise DataError(
+                f"{p}: needs a liquidation column (one of {', '.join(LIQUIDATION_COLUMNS)}"
+                " or long_liquidations + short_liquidations)"
+            )
+        values = df[value_col].astype(float)
+
+    series = pd.Series(values.to_numpy(dtype=float), index=ts).sort_index()
+    series = series[~series.index.duplicated(keep="last")].dropna()
+    if series.empty:
+        raise DataError(f"{p}: no usable liquidation rows")
+    series.name = "liquidations"
+    return series
+
+
+def attach_liquidations(
+    bars: pd.DataFrame,
+    liquidations: pd.Series,
+    *,
+    window: int = 24,
+    baseline: int = 168,
+) -> pd.DataFrame:
+    """Attach liquidation pressure to bars without look-ahead.
+
+    A print stamped ``T`` describes what already happened at ``T``; bars that
+    *open* before ``T`` cannot know it.
+    """
+    if liquidations.empty:
+        raise DataError("liquidations series is empty")
+    feats = liquidation_features(liquidations, window=window, baseline=baseline)
+    aligned = feats.reindex(bars.index, method="ffill")
+    out = bars.copy()
+    for col in aligned.columns:
+        out[col] = aligned[col]
+    out.attrs["liquidation_prints"] = int(len(feats))
+    return out
+
+
+def synthetic_liquidations(
+    bars: pd.DataFrame, *, seed: int = 11, hourly: bool = True
+) -> pd.Series:
+    """Deterministic liquidation bursts for offline demos and tests."""
+    rng = np.random.default_rng(seed)
+    step = 1 if hourly else max(1, len(bars) // 500)
+    idx = bars.index[::step]
+    base = rng.gamma(shape=2.0, scale=1.2e6, size=len(idx))
+    spikes = rng.random(len(idx)) < 0.03
+    base[spikes] *= 8.0
+    return pd.Series(base, index=idx, name="liquidations")
 
 
 def synthetic_funding(
