@@ -138,6 +138,7 @@ alerts:
 validation:
   oos_fraction: 0.3
   walk_forward_windows: 4
+  wf_max_combos: 12          # تركيبات كل نافذة في المشي للأمام (ثابت لضمان قابلية التكرار)
   permutation_runs: 200
   monte_carlo_runs: 500
   seed: 7

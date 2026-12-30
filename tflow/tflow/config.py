@@ -305,6 +305,9 @@ class ScalingConfig:
 @dataclass
 class ValidationConfig:
     oos_fraction: float = 0.3
+    #: parameter combinations tried per walk-forward window. Fixed (not derived
+    #: from other budgets) so the same question always gets the same answer.
+    wf_max_combos: int = 12
     walk_forward_windows: int = 4
     permutation_runs: int = 200
     monte_carlo_runs: int = 500
