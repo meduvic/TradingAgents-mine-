@@ -25,7 +25,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from .config import Config
 from .risk import halt_path
@@ -58,6 +58,7 @@ class Fill:
     price: float
     fee: float
     reason: str
+    ref_price: float | None = None  # the price we *decided* at: measures real slippage
     order_id: str | None = None
     client_order_id: str | None = None
     dry_run: bool = True
@@ -80,7 +81,9 @@ class Executor(Protocol):
         reduce_only: bool = False,
     ) -> Fill: ...
 
-    def protective_stop(self, symbol: str, side: str, qty: float, stop_price: float) -> str | None: ...
+    def protective_stop(
+        self, symbol: str, side: str, qty: float, stop_price: float, client_id: str | None = None
+    ) -> str | None: ...
 
     def fetch_positions(self) -> dict[str, float]: ...
 
@@ -103,6 +106,17 @@ class PaperExecutor:
         self.config = config
         self.fills_path = Path(fills_path) if fills_path else None
         self.fills: list[Fill] = []
+        # the bot sets this to the bar clock during a replay, so fills carry the
+        # market's time rather than the wall clock of the replay run
+        self.clock: Callable[[], str] | None = None
+
+    def _now(self) -> str:
+        if self.clock is not None:
+            try:
+                return self.clock()
+            except Exception:  # a broken clock must never block an order
+                pass
+        return datetime.now(timezone.utc).isoformat()
 
     def _slip(self, price: float, side: str) -> float:
         s = float(self.config.costs.slippage_pct)
@@ -124,13 +138,14 @@ class PaperExecutor:
         price = self._slip(float(ref_price), side)
         fee = abs(price * qty) * float(self.config.costs.fee_pct)
         fill = Fill(
-            ts=datetime.now(timezone.utc).isoformat(),
+            ts=self._now(),
             symbol=symbol,
             side=side,
             qty=float(qty),
             price=price,
             fee=fee,
             reason=reason or ("reduce" if reduce_only else "entry"),
+            ref_price=float(ref_price),
             client_order_id=client_id,
             dry_run=True,
         )
@@ -139,8 +154,12 @@ class PaperExecutor:
         log.info("paper fill %s %s %.6f @ %.6f fee %.4f (%s)", side, symbol, qty, price, fee, fill.reason)
         return fill
 
-    def protective_stop(self, symbol: str, side: str, qty: float, stop_price: float) -> str | None:
-        # paper mode: the bot checks the stop itself on every closed bar
+    def protective_stop(
+        self, symbol: str, side: str, qty: float, stop_price: float, client_id: str | None = None
+    ) -> str | None:
+        # paper mode: the bot checks the stop itself on every closed bar, so there is
+        # no resting order — but the signature must match the live executor, otherwise
+        # a keyword argument makes every single paper entry look like a failed stop
         return None
 
     def cancel_all(self, symbol: str) -> None:
@@ -271,6 +290,7 @@ class CcxtExecutor:
             price=price,
             fee=fee,
             reason=reason,
+            ref_price=float(ref_price),
             order_id=str(order.get("id")),
             client_order_id=client_id,
             dry_run=False,
