@@ -134,6 +134,29 @@ python -m tflow paper --source synthetic --iterations 400         # paper tradin
 See [tflow/README.md](tflow/README.md) for the catalogue-to-code map, and
 [tflow/docs/production-checklist.md](tflow/docs/production-checklist.md) before risking money.
 
+### tflow is moving to its own repository
+
+`tflow` is a Python project that shares nothing with the TypeScript app beside it: separate
+runtime, separate tests, separate CI. Keeping it here means two release cycles and two
+ignore-files in one place, so it gets its own home:
+
+```bash
+./scripts/split-tflow-to-own-repo.sh              # creates meduvic/tflow (private) and pushes
+./scripts/split-tflow-to-own-repo.sh owner/name   # or any other name
+./scripts/split-tflow-to-own-repo.sh /tmp/probe.git   # local target, to try it first
+```
+
+What the script guarantees:
+
+- **history, not a copy** — `git subtree split --prefix=tflow` replays every commit that touched
+  the folder (9 of them) with its own message; nothing is squashed into "initial import";
+- it works in a throwaway clone, so no extra branch appears in this repository;
+- it adds what a standalone repo needs and this one provided: a root-level CI workflow (the old
+  one filtered on `tflow/**`), the LICENSE, and a README note about where the code came from;
+- it **does not delete `tflow/` here**. Removing the source while it is still the only working
+  copy is how projects lose a week of work — deletion is a separate, deliberate step _after_
+  the new repository clones and its CI is green.
+
 ## Documentation
 
 - [Install](docs/install.md): the installer, npm, release files and updates.
