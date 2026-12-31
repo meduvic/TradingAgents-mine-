@@ -117,45 +117,23 @@ For a known kind of research it follows a skill:
 
 You can add your own agents and skills as Markdown files ([docs/usage.md](docs/usage.md)).
 
-## TFlow — automated trading bot (this fork)
+## tFlow — automated trading bot (its own repository)
 
-This branch adds [`tflow/`](tflow/README.md): a self-contained Python bot built from the
-Research → Backtest → Implement catalogue. It trades only what has survived fees, slippage,
-out-of-sample, walk-forward, permutation and Monte-Carlo checks — and it stays in paper mode
-until you explicitly say otherwise.
+`tflow` is a Python project: separate runtime, separate tests, separate CI. It now lives at
+[`meduvic/tflow`](https://github.com/meduvic/tflow) (private) with its full commit history.
 
 ```bash
+git clone https://github.com/meduvic/tflow.git
 cd tflow && ./scripts/setup.sh
 python -m tflow backtest --source synthetic --strategy breakout   # HTML report, offline
 python -m tflow validate --source synthetic --quick               # anti-overfitting gates
 python -m tflow paper --source synthetic --iterations 400         # paper trading loop
 ```
 
-See [tflow/README.md](tflow/README.md) for the catalogue-to-code map, and
-[tflow/docs/production-checklist.md](tflow/docs/production-checklist.md) before risking money.
-
-### tflow is moving to its own repository
-
-`tflow` is a Python project that shares nothing with the TypeScript app beside it: separate
-runtime, separate tests, separate CI. Keeping it here means two release cycles and two
-ignore-files in one place, so it gets its own home:
-
-```bash
-./scripts/split-tflow-to-own-repo.sh              # creates meduvic/tflow (private) and pushes
-./scripts/split-tflow-to-own-repo.sh owner/name   # or any other name
-./scripts/split-tflow-to-own-repo.sh /tmp/probe.git   # local target, to try it first
-```
-
-What the script guarantees:
-
-- **history, not a copy** — `git subtree split --prefix=tflow` replays every commit that touched
-  the folder (9 of them) with its own message; nothing is squashed into "initial import";
-- it works in a throwaway clone, so no extra branch appears in this repository;
-- it adds what a standalone repo needs and this one provided: a root-level CI workflow (the old
-  one filtered on `tflow/**`), the LICENSE, and a README note about where the code came from;
-- it **does not delete `tflow/` here**. Removing the source while it is still the only working
-  copy is how projects lose a week of work — deletion is a separate, deliberate step _after_
-  the new repository clones and its CI is green.
+It is no longer tracked here, so a change to the bot is one pull request in one repository
+instead of two release cycles in one. The history before the split is still in this
+repository's commits, and the split itself is reproducible with
+`scripts/split-tflow-to-own-repo.sh`.
 
 ## Documentation
 

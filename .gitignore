@@ -4,3 +4,13 @@ coverage/
 *.log
 .env
 dist-bin/
+
+# leftovers from the tflow split: the bot moved to its own repository, but the
+# downloaded data and the local run artefacts stay on this machine
+tflow/data/
+tflow/reports/
+tflow/logs/
+tflow/state/
+tflow/journal/
+tflow/*.egg-info/
+tflow/**/__pycache__/
