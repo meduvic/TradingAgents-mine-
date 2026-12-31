@@ -246,6 +246,18 @@ class TradingBot:
         self.portfolio = PortfolioGuard(
             PortfolioConfig(**vars(config.portfolio)), bot_id, root=self.root
         )
+        #: The backtester can rest limit orders; the exchange adapter here still
+        #: sends market orders. Running a limit backtest against market execution
+        #: is a silent lie, so say it out loud once per process.
+        self.execution_mismatch = str(getattr(config.costs, "order_type", "market")) != "market"
+        if self.execution_mismatch and "execution-mismatch" not in self._warned:
+            self._warned.add("execution-mismatch")
+            log.warning(
+                "backtest uses %r execution but the live adapter sends market orders — "
+                "the measured edge is optimistic until limit execution is wired in",
+                config.costs.order_type,
+            )
+
         #: catalog step 26 — how much real capital this bot has *earned*
         self.scaling = ScalingLadder(
             config.scaling,
@@ -348,6 +360,29 @@ class TradingBot:
                 pass
             self.state.position = None
         return True
+
+    def _vol_multiplier(self, row: pd.Series, price: float) -> float:
+        """Same volatility target as the backtester (never above 1.0)."""
+        risk = self.config.risk
+        if risk.sizing_mode != "vol_target":
+            return 1.0
+        atr = row.get("atr")
+        if atr is None or not np.isfinite(float(atr)) or price <= 0:
+            return 1.0
+        bars_per_day = max(24.0 / max(self._bar_hours(), 1e-6), 1.0)
+        daily_move = (float(atr) / price) * np.sqrt(bars_per_day)
+        if daily_move <= 0:
+            return risk.vol_max_mult
+        return float(min(max(risk.vol_target_daily / daily_move, risk.vol_min_mult), risk.vol_max_mult))
+
+    def _bar_hours(self) -> float:
+        """Length of one bar in hours, from the configured timeframe."""
+        from .data import timeframe_to_offset
+
+        try:
+            return max(float(timeframe_to_offset(self.config.timeframe).total_seconds()) / 3600.0, 1e-6)
+        except Exception:  # unknown timeframe string: assume hourly
+            return 1.0
 
     def _exit_horizon(self) -> int:
         bars_per_day = 24.0 / max(timeframe_to_offset(self.config.timeframe).total_seconds() / 3600.0, 1e-9)
@@ -491,6 +526,20 @@ class TradingBot:
         side = pos["side"]
         stop = float(pos["stop"])
         o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        if self.config.costs.funding_carry:
+            # A perp long pays when funding is positive; the exchange takes it from
+            # the account every 8h. Paper mode must feel the same charge or the
+            # rehearsal is free money that reality will not lend.
+            rate = float(row.get("funding", np.nan)) if "funding" in row.index else float("nan")
+            if not np.isfinite(rate) and "funding_apr" in row.index:
+                apr = float(row.get("funding_apr", np.nan))
+                rate = apr / (365.0 * 3.0) if np.isfinite(apr) else float("nan")
+            if np.isfinite(rate) and rate:
+                hours = self._bar_hours()
+                charge = float(pos["qty"]) * c * (1 if side == "long" else -1) * rate * (hours / 8.0)
+                self.state.equity -= charge
+                pos["funding"] = float(pos.get("funding") or 0.0) + charge
+                self.state.position = pos  # type: ignore[assignment]
         r_unit = float(pos.get("risk_per_unit") or 0.0) or 1e-9
         sign = 1 if side == "long" else -1
         favourable = h if sign > 0 else l
@@ -574,7 +623,7 @@ class TradingBot:
                 )
             )
             return False
-        risk_mult = portfolio_mult * ladder_mult
+        risk_mult = portfolio_mult * ladder_mult * self._vol_multiplier(row, price)
         if risk_mult <= 0:
             self._log_decision(
                 Decision(
@@ -635,6 +684,7 @@ class TradingBot:
             "targets": targets,
             "bars_held": 0,
             "mfe_r": 0.0,
+            "funding": 0.0,
             "opened_at": fill.ts,
             "reason": str(row.get("reason") or self.strategy.name),
             "realized": 0.0,

@@ -183,6 +183,13 @@ class RiskConfig:
     max_daily_trades: int = 6
     tp1_fraction: float = 0.5
     move_stop_to_be_after_tp1: bool = True
+    #: "fixed" risks the same fraction of equity in every trade; "vol_target"
+    #: scales it down when the market is wild, so one position means one size of
+    #: surprise. It can only reduce risk, never increase it.
+    sizing_mode: str = "fixed"
+    vol_target_daily: float = 0.01
+    vol_min_mult: float = 0.2
+    vol_max_mult: float = 1.0
     #: trailing stop in R multiples (off by default: it changes every backtest)
     trailing_enabled: bool = False
     trailing_after_r: float = 1.0
@@ -199,6 +206,12 @@ class RiskConfig:
             raise ConfigError("max_leverage must be >= 1")
         if self.start_equity <= 0:
             raise ConfigError("start_equity must be positive")
+        if self.sizing_mode not in ("fixed", "vol_target"):
+            raise ConfigError("risk.sizing_mode must be 'fixed' or 'vol_target'")
+        if not 0 < self.vol_target_daily <= 0.1:
+            raise ConfigError("risk.vol_target_daily must be in (0, 0.1]")
+        if not 0 < self.vol_min_mult <= self.vol_max_mult <= 1.0:
+            raise ConfigError("risk.vol_min_mult/max_mult must satisfy 0 < min <= max <= 1")
         if self.trailing_enabled:
             if self.trailing_after_r <= 0:
                 raise ConfigError("trailing_after_r must be > 0")
@@ -220,9 +233,34 @@ class BreakerConfig:
 
 @dataclass
 class CostConfig:
+    #: "market" pays taker + slippage and always fills; "limit" rests an order at
+    #: the signal price, pays the maker fee when touched, and simply misses the
+    #: trade when it is not. The second is cheaper *and* less honest-looking,
+    #: which is exactly why it has to be measured rather than assumed.
+    order_type: str = "market"
     fee_pct: float = 0.0006
+    maker_fee_pct: float = 0.0002
+    limit_offset_pct: float = 0.0
+    limit_wait_bars: int = 1
     slippage_pct: float = 0.0005
+    #: charge perpetual funding carry while a position is open (catalog-truth:
+    #: a long pays when funding is positive). Off means "pretend holding is free",
+    #: which is only useful for isolating the effect in an experiment.
+    funding_carry: bool = True
+    #: flat per-day carry used only when the frame has no funding columns at all
     funding_pct_per_day: float = 0.0
+
+    def validate(self) -> None:
+        if self.order_type not in ("market", "limit"):
+            raise ConfigError("costs.order_type must be 'market' or 'limit'")
+        if not 0 <= self.maker_fee_pct <= self.fee_pct <= 0.01:
+            raise ConfigError("costs.maker_fee_pct must be in [0, fee_pct] — a maker fee above taker is a typo")
+        if not 0 <= self.limit_offset_pct <= 0.01:
+            raise ConfigError("costs.limit_offset_pct must be in [0, 0.01]")
+        if not 1 <= self.limit_wait_bars <= 5:
+            raise ConfigError("costs.limit_wait_bars must be in [1, 5]")
+        if not 0 <= self.slippage_pct <= 0.01:
+            raise ConfigError("costs.slippage_pct must be in [0, 0.01]")
 
 
 @dataclass
@@ -415,6 +453,7 @@ class Config:
         self.engine.validate()
         self.portfolio.validate()
         self.scaling.validate()
+        self.costs.validate()
         if not self.symbols:
             raise ConfigError("at least one symbol is required")
         if self.risk.risk_per_trade * self.risk.max_open_positions > 0.05:

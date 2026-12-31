@@ -848,6 +848,82 @@ def _ladder(cfg, args):
     )
 
 
+def _parse_member(spec: str, default_strategy: str) -> tuple[str, str, str, str, str | None]:
+    """Parse ``SYMBOL,TIMEFRAME,CSV[,STRATEGY[,FUNDING_CSV]]``."""
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) < 3:
+        raise ValueError(f"member '{spec}' must be SYMBOL,TIMEFRAME,CSV[,STRATEGY[,FUNDING_CSV]]")
+    symbol, timeframe, csv = parts[0], parts[1], parts[2]
+    strategy = parts[3] if len(parts) > 3 and parts[3] else default_strategy
+    funding = parts[4] if len(parts) > 4 and parts[4] else None
+    return symbol, timeframe, csv, strategy, funding
+
+
+def cmd_basket(args: argparse.Namespace) -> int:
+    """Several bots, one curve: is the diversification real or assumed? (step 24)"""
+    from .basket import Member, basket_backtest
+    from .data import read_csv, read_funding_csv, resample_ohlcv
+
+    cfg = _config(args)
+    members = []
+    for spec in args.member or []:
+        try:
+            symbol, timeframe, csv, strategy, funding_path = _parse_member(spec, cfg.strategy.name)
+        except ValueError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 2
+        frame = read_csv(csv)
+        if timeframe and timeframe != cfg.timeframe:
+            frame = resample_ohlcv(frame, timeframe)
+        members.append(
+            Member(
+                symbol, timeframe, strategy, frame,
+                read_funding_csv(funding_path) if funding_path else None,
+            )
+        )
+    if len(members) < 2:
+        print("✗ المحفظة تحتاج عضوين على الأقل: --member SYMBOL,TF,CSV,STRATEGY,FUNDING", file=sys.stderr)
+        return 2
+
+    result = basket_backtest(cfg, members)
+    if args.json:
+        payload = {k: v for k, v in result.items() if k not in ("equity", "correlation")}
+        payload["correlation"] = result.get("correlation", pd.DataFrame()).round(3).to_dict()
+        print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+        return 0
+
+    print("\n=== المحفظة ===")
+    for name, row in (result.get("members") or {}).items():
+        if row.get("error"):
+            print(f"  ✗ {name}: {row['error']}")
+            continue
+        m = row["metrics"]
+        print(f"  · {name:28s} عائد {m['total_return_pct']:+7.2f}% · DD {m['max_drawdown_pct']:5.2f}% · "
+              f"شارب {m['sharpe']:+5.2f} · {m['num_trades']:3d} صفقة")
+    if result.get("error"):
+        print(f"✗ {result['error']}", file=sys.stderr)
+        return 1
+    m = result["metrics"]
+    div = result.get("diversification") or {}
+    print(f"\nالمجمّع: عائد {m['total_return_pct']:+.2f}% · تراجع {m['max_drawdown_pct']:.2f}% · شارب {m['sharpe']:.2f}")
+    print(f"  أسوأ عضو منفرداً: {div.get('worst_member_drawdown_pct')}% · "
+          f"المحفظة: {div.get('portfolio_drawdown_pct')}% · "
+          f"متوسط الارتباط: {div.get('average_pair_correlation')}")
+    corr = result.get("correlation")
+    if corr is not None and len(corr) > 1:
+        print("\nمصفوفة الارتباط اليومي:")
+        print(corr.round(2).to_string())
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            json.dumps({k: v for k, v in result.items() if k != "equity"}, indent=2, default=str),
+            encoding="utf-8",
+        )
+        print(f"📄 {out}")
+    return 0
+
+
 def cmd_scale(args: argparse.Namespace) -> int:
     """The promotion ladder of catalog step 26, as state instead of memory."""
     from .scaling import ScalingError
@@ -1061,6 +1137,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception as exc:  # a broken ladder file must not hide the other checks
         ladder = {}
         warnings.append(("scaling ladder", f"unreadable: {exc}"))
+    if str(getattr(cfg.costs, "order_type", "market")) != "market":
+        warnings.append(
+            (
+                "execution model",
+                f"costs.order_type={cfg.costs.order_type}: الاختبار الرجعي يفترض أوامر limit "
+                "والمنفّذ الحيّ يرسل market — لا تعتمد أرقام الاختبار حتى يُوحَّد الاثنان",
+            )
+        )
     if ladder:
         if ladder.get("managed"):
             checks.append(
@@ -1227,6 +1311,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--body", help="نص التنبيه")
     p.add_argument("--heartbeat", action="store_true", help="أرسل ملخص الحالة بدل نص حر")
     p.set_defaults(func=cmd_notify)
+
+    p = sub.add_parser("basket", help="محفظة أعضاء متعددين: هل التنويع حقيقي؟ (خطوة 24)")
+    common(p, data=False)
+    p.add_argument("--member", action="append",
+                   help="SYMBOL,TIMEFRAME,CSV[,STRATEGY[,FUNDING_CSV]] — كرّرها لكل عضو")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--out", help="اكتب ملخص JSON لهذا المسار")
+    p.set_defaults(func=cmd_basket)
 
     p = sub.add_parser("scale", help="سلّم التوسّع: من البحث إلى مال حقيقي (خطوة 26)")
     common(p, data=False)

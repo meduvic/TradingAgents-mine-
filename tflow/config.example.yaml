@@ -77,6 +77,11 @@ risk:
   max_daily_trades: 6        # حماية من فرط التداول
   tp1_fraction: 0.5          # اخرج 50% عند الهدف الأول
   move_stop_to_be_after_tp1: true
+  # fixed: نسبة ثابتة | vol_target: صغّر الحجم عندما يكون التقلب أعلى من الهدف
+  sizing_mode: fixed
+  vol_target_daily: 0.01
+  vol_min_mult: 0.2
+  vol_max_mult: 1.0
   # وقف متحرك (اختياري): بعد +1R، ابقِ الوقف 0.75R خلف أفضل سعر
   # القياس على BTC 4h: يحسّن بوت التمويل (3→4 بوابات) ويُضعف الاختراق (4→3)
   trailing_enabled: false
@@ -91,10 +96,18 @@ circuit_breakers:
   monthly: 0.15              # -15% → إيقاف كامل + إعادة ضبط يدوية
 
 # تكاليف واقعية — لا تجعلها صفراً (خطوة 8 / التحذير 4)
+# التنفيذ والتكلفة (خطوة 7 + 11)
 costs:
+  # market: نفّذ فوراً + انزلاق | limit: أمر معلّق عند الإغلاق + رسوم maker (وتفوّت ما لم يُلمس)
+  order_type: market
+  maker_fee_pct: 0.0002
+  limit_offset_pct: 0.0
+  limit_wait_bars: 1
+  # تمويل العقود الدائمة: طويل يدفع عندما يكون التمويل موجباً
+  funding_carry: true
+  funding_pct_per_day: 0.0
   fee_pct: 0.0006            # 0.06% لكل جانب
   slippage_pct: 0.0005       # 0.05% انزلاق لكل تنفيذ
-  funding_pct_per_day: 0.0   # ضع قيمة موجبة لمحاكاة تمويل العقود الدائمة
 
 engine:
   fill_on: next_open         # الإشارة على الإغلاق، والتنفيذ عند فتح الشمعة التالية

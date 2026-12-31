@@ -68,6 +68,8 @@ class Position:
     mfe_r: float = 0.0
     be_moved: bool = False
     trailed: bool = False
+    #: funding carry actually charged while the position was open (+ = paid)
+    funding: float = 0.0
 
     @property
     def sign(self) -> int:
@@ -109,6 +111,7 @@ class Trade:
     exit_reason: str
     mae_r: float
     mfe_r: float
+    funding: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +130,7 @@ class Trade:
             "exit_reason": self.exit_reason,
             "mae_r": round(self.mae_r, 4),
             "mfe_r": round(self.mfe_r, 4),
+            "funding": round(self.funding, 4),
         }
 
 
@@ -166,6 +170,68 @@ def to_utc_timestamp(value: str | pd.Timestamp) -> pd.Timestamp:
     """Coerce anything datetime-ish to a tz-aware UTC Timestamp."""
     ts = pd.Timestamp(value)
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _volatility_multipliers(
+    frame: pd.DataFrame,
+    signals: pd.DataFrame,
+    bars_per_day: float | None,
+    mode: str,
+    target_daily: float,
+    min_mult: float,
+    max_mult: float,
+) -> np.ndarray | None:
+    """Risk multiplier that keeps the *daily* swing of a position roughly constant.
+
+    A 1.25 % risk on a quiet market and on a violent one are not the same bet: the
+    second moves three times as far per day. This scales risk down when the typical
+    daily range is above target — never up, because "volatility is low" is not a
+    reason to bet more.
+    """
+    if mode != "vol_target":
+        return None
+    if "atr" in signals.columns:
+        atr_series = signals["atr"].astype(float)
+    else:  # a scripted or external strategy may not compute features itself
+        from ..indicators import atr as _atr
+
+        atr_series = _atr(frame).astype(float)
+    per_day = float(bars_per_day or 24.0)
+    daily_move = (atr_series / frame["close"].astype(float)) * np.sqrt(max(per_day, 1.0))
+    ratio = target_daily / daily_move.replace(0.0, np.nan)
+    mult = ratio.clip(lower=min_mult, upper=max_mult).fillna(max_mult)
+    return np.asarray(mult.to_numpy(dtype=float))
+
+
+def _bar_hours(index: pd.DatetimeIndex) -> float:
+    """Length of one bar in hours (1.0 on 1h, 4.0 on 4h …)."""
+    if index is None or len(index) < 3:
+        return 1.0
+    deltas = pd.Series(index).diff().dropna()
+    if deltas.empty:
+        return 1.0
+    return max(float(deltas.dt.total_seconds().median()) / 3600.0, 1e-6)
+
+
+def _funding_per_bar(
+    frame: pd.DataFrame, bar_hours: float, fallback_pct_per_day: float
+) -> np.ndarray | None:
+    """Funding charge per bar for a **long of one unit** (short pays the negative).
+
+    Returns ``None`` when the run has no funding information at all, which keeps
+    spot backtests exactly as they were.
+    """
+    if "funding" in frame.columns:  # raw 8-hourly rate
+        rate = frame["funding"].to_numpy(dtype=float)
+        per_bar = rate * (bar_hours / 8.0)
+    elif "funding_apr" in frame.columns:  # annualised fraction
+        rate = frame["funding_apr"].to_numpy(dtype=float)
+        per_bar = rate / (365.0 * 24.0 / bar_hours)
+    elif fallback_pct_per_day:
+        per_bar = np.full(len(frame), float(fallback_pct_per_day) * (bar_hours / 24.0))
+    else:
+        return None
+    return np.where(np.isfinite(per_bar), per_bar, 0.0)
 
 
 def _bars_per_day(index: pd.DatetimeIndex) -> float | None:
@@ -265,13 +331,37 @@ class Backtester:
 
         fees_pct = float(cfg.costs.fee_pct)
         slip = float(cfg.costs.slippage_pct)
+        order_type = str(getattr(cfg.costs, "order_type", "market") or "market")
+        maker_pct = float(getattr(cfg.costs, "maker_fee_pct", fees_pct))
+        limit_offset = float(getattr(cfg.costs, "limit_offset_pct", 0.0) or 0.0)
+        limit_wait = int(getattr(cfg.costs, "limit_wait_bars", 1) or 1)
+        use_maker = order_type == "limit"
+
+        # ---- funding carry (perpetuals pay to hold) ------------------------ #
+        # The frame may carry the raw 8-hourly rate ("funding") or the annualised
+        # one ("funding_apr"). A long pays when the rate is positive; a short is
+        # paid. Ignoring this made every long look free and the funding bot's own
+        # thesis invisible in its P&L.
+        bar_hours = _bar_hours(index)
+        funding_per_bar = (
+            _funding_per_bar(frame, bar_hours, cfg.costs.funding_pct_per_day)
+            if cfg.costs.funding_carry
+            else None
+        )
         equity_start = float(start_equity if start_equity is not None else cfg.risk.start_equity)
+
+        vol_mult_a = _volatility_multipliers(
+            frame, signals, bars_per_day, cfg.risk.sizing_mode,
+            cfg.risk.vol_target_daily, cfg.risk.vol_min_mult, cfg.risk.vol_max_mult,
+        )
 
         equity_values = np.full(len(frame), np.nan)
         cash = equity_start
         pos: Position | None = None
         pending_side: str | None = None
         pending_idx: int | None = None
+        pending_limit: float | None = None
+        pending_expires: int = 0
         trades: list[Trade] = []
         events: list[dict[str, Any]] = []
         breaker_events: list[BreakerEvent] = []
@@ -291,6 +381,7 @@ class Backtester:
             reason: str,
             apply_slip: bool = True,
             bar_idx: int | None = None,
+            maker: bool = False,
         ) -> None:
             nonlocal pos, cash, cooldown_until_idx
             assert pos is not None
@@ -298,7 +389,7 @@ class Backtester:
             if qty <= 0:
                 return
             fill = price * (1 - pos.sign * slip) if apply_slip else price
-            fee = abs(fill * qty) * fees_pct
+            fee = abs(fill * qty) * (maker_pct if (maker and use_maker) else fees_pct)
             pnl = (fill - pos.entry) * qty * pos.sign - fee
             cash += pnl
             pos.realized_pnl += pnl
@@ -310,7 +401,7 @@ class Backtester:
             if pos.qty <= 1e-12:
                 total_qty = sum(q for _, q in pos.exit_prices)
                 avg_exit = sum(p * q for p, q in pos.exit_prices) / total_qty if total_qty else fill
-                net = pos.realized_pnl
+                net = pos.realized_pnl - pos.funding
                 r_mult = net / (pos.initial_qty * pos.risk_per_unit) if pos.risk_per_unit else 0.0
                 trades.append(
                     Trade(
@@ -329,6 +420,7 @@ class Backtester:
                         exit_reason=reason,
                         mae_r=pos.mae_r,
                         mfe_r=pos.mfe_r,
+                        funding=pos.funding,
                     )
                 )
                 pos = None
@@ -337,13 +429,17 @@ class Backtester:
                     if pad > 0:
                         cooldown_until_idx = bar_idx + pad
 
-        def open_position(ts: pd.Timestamp, price: float, side: str, sig_idx: int) -> None:
+        def open_position(
+            ts: pd.Timestamp, price: float, side: str, sig_idx: int, *, maker: bool = False
+        ) -> None:
             nonlocal pos, cash, trades_today
             raw_stop = stop_long_a[sig_idx] if side == "long" else stop_short_a[sig_idx]
             if not np.isfinite(raw_stop):
                 return
+            risk_mult = float(vol_mult_a[sig_idx]) if vol_mult_a is not None else 1.0
             sizing: Sizing = size_position(
-                equity=cash, entry=price, stop=float(raw_stop), side=side, cfg=cfg.risk
+                equity=cash, entry=price, stop=float(raw_stop), side=side, cfg=cfg.risk,
+                risk_multiplier=risk_mult,
             )
             if not sizing.ok:
                 record("reject", ts, side=side, reason=sizing.reject_reason)
@@ -394,7 +490,7 @@ class Backtester:
                     )
                     return
 
-            fee = sizing.notional * fees_pct
+            fee = sizing.notional * (maker_pct if (maker and use_maker) else fees_pct)
             cash -= fee
             reason = reason_a[sig_idx] or side
             pos = Position(
@@ -440,16 +536,36 @@ class Backtester:
             # ---- 1. fill a pending entry at this bar's open ------------------ #
             if pending_side is not None and pos is None:
                 side = pending_side
-                entry = o * (1 + slip) if side == "long" else o * (1 - slip)
                 can_trade = halted_until is None or ts >= halted_until
-                if not monthly_stop and can_trade:
-                    open_position(ts, entry, side, int(pending_idx))
-                pending_side = None
-                pending_idx = None
+                if use_maker and pending_limit is not None:
+                    touched = (l <= pending_limit) if side == "long" else (h >= pending_limit)
+                    if touched and not monthly_stop and can_trade:
+                        open_position(ts, float(pending_limit), side, int(pending_idx), maker=True)
+                        pending_side = None
+                        pending_idx = None
+                        pending_limit = None
+                    elif i >= pending_expires:
+                        # The market never came back to us: a missed trade is a
+                        # real outcome of resting orders, not something to hide.
+                        record("missed", ts, side=side, limit=round(float(pending_limit), 8))
+                        pending_side = None
+                        pending_idx = None
+                        pending_limit = None
+                else:
+                    entry = o * (1 + slip) if side == "long" else o * (1 - slip)
+                    if not monthly_stop and can_trade:
+                        open_position(ts, entry, side, int(pending_idx))
+                    pending_side = None
+                    pending_idx = None
 
             # ---- 2. manage the open position intrabar ---------------------- #
             if pos is not None:
                 pos.bars_held += 1
+                if funding_per_bar is not None:
+                    charge = pos.qty * c * pos.sign * funding_per_bar[i]
+                    if charge:
+                        cash -= charge
+                        pos.funding += charge
                 r_unit = pos.risk_per_unit if pos.risk_per_unit else 1e-9
                 favorable = h if pos.side == "long" else l
                 adverse = l if pos.side == "long" else h
@@ -469,7 +585,9 @@ class Backtester:
                         hit = (h >= t.price) if pos.side == "long" else (l <= t.price)
                         if not hit:
                             continue
-                        close_position(ts, t.price, min(t.fraction, 1.0), t.label, apply_slip=False)
+                        close_position(
+                            ts, t.price, min(t.fraction, 1.0), t.label, apply_slip=False, maker=True
+                        )
                         t.filled = True
                         if t.label == "tp1" and cfg.risk.move_stop_to_be_after_tp1 and pos is not None:
                             # break-even *after fees*: entry +/- 10 % of 1R, so a
@@ -545,6 +663,10 @@ class Backtester:
                             equity_values[i] = cash if pos is None else cash + pos.unrealized(c)
                         else:
                             pending_side, pending_idx = side, i
+                            if use_maker:
+                                offset = c * limit_offset
+                                pending_limit = c - offset if side == "long" else c + offset
+                                pending_expires = i + limit_wait
 
         # ---- close anything left at the end -------------------------------- #
         last_ts = index[-1]
@@ -573,6 +695,12 @@ class Backtester:
             meta={
                 "fee_pct": fees_pct,
                 "slippage_pct": slip,
+                "order_type": order_type,
+                "sizing_mode": cfg.risk.sizing_mode,
+                "maker_fee_pct": maker_pct if use_maker else None,
+                "missed_entries": sum(1 for e in events if e["event"] == "missed"),
+                "funding_charged": bool(funding_per_bar is not None),
+                "funding_total": round(sum(t.funding for t in trades), 4),
                 "warmup_bars": warmup,
                 "loop_start": loop_start,
                 "allowed_regimes": list(self.strategy.allowed_regimes),
