@@ -316,7 +316,9 @@ class TradingBot:
 
     # -- position management ---------------------------------------------- #
 
-    def _close(self, qty: float, price: float, reason: str, *, final: bool = False) -> bool:
+    def _close(
+        self, qty: float, price: float, reason: str, *, final: bool = False, ts: Any = None
+    ) -> bool:
         pos = self.state.position
         if not pos:
             return False
@@ -343,6 +345,19 @@ class TradingBot:
         self.state.equity += pnl
         self.state.realized_pnl += pnl
         self.state.total_fees += fill.fee
+
+        # every close is a first-class decision: the drift report pairs it with the
+        # entry to measure holding time and win rate on real executions
+        self._log_decision(
+            Decision(
+                (ts.isoformat() if hasattr(ts, "isoformat") else str(ts)) if ts is not None
+                else datetime.now(timezone.utc).isoformat(),
+                "exit", reason, self.symbol,
+                fill.price, qty, self.state.equity, str(pos.get("regime") or ""),
+                {"final": bool(final or pos["qty"] <= 1e-12), "pnl": round(pnl, 6),
+                 "fee": round(fill.fee, 6), "entry": float(pos["entry"])},
+            )
+        )
 
         if final or pos["qty"] <= 1e-12:
             self.state.trades += 1
@@ -548,7 +563,8 @@ class TradingBot:
         gapped = (o <= stop) if side == "long" else (o >= stop)
         touched = (l <= stop) if side == "long" else (h >= stop)
         if gapped or touched:
-            return self._close(float(pos["qty"]), o if gapped else stop, "stop-gap" if gapped else "stop")
+            return self._close(float(pos["qty"]), o if gapped else stop,
+                               "stop-gap" if gapped else "stop", ts=ts)
 
         for target in pos.get("targets", []):
             if target.get("filled"):
@@ -559,7 +575,7 @@ class TradingBot:
             qty = float(pos["qty"]) * float(target["fraction"])
             if qty * c < self.config.risk.min_notional:
                 continue
-            self._close(qty, float(target["price"]), target.get("label", "tp"))
+            self._close(qty, float(target["price"]), target.get("label", "tp"), ts=ts)
             target["filled"] = True
             if target.get("label") == "tp1" and self.config.risk.move_stop_to_be_after_tp1:
                 pos = self.state.position
@@ -595,9 +611,9 @@ class TradingBot:
             strat_exit = bool(row.get("exit_long" if side == "long" else "exit_short"))
             timed_out = int(pos.get("bars_held", 0)) >= int(self.strategy.exit_horizon())
             if strat_exit:
-                return self._close(float(pos["qty"]), c, "strategy", final=True)
+                return self._close(float(pos["qty"]), c, "strategy", final=True, ts=ts)
             if timed_out:
-                return self._close(float(pos["qty"]), c, "time", final=True)
+                return self._close(float(pos["qty"]), c, "time", final=True, ts=ts)
         return False
 
     # -- entry ------------------------------------------------------------- #
@@ -703,7 +719,11 @@ class TradingBot:
             )
         except Exception as exc:  # a missing protective stop is an emergency
             self._alert("error", "فشل وضع وقف الخسارة", f"`{exc}` — إغلاق المركز فوراً")
-            self._close(fill.qty, price, "no-protective-stop", final=True)
+            self._log_decision(
+                Decision(ts.isoformat(), "error", f"protective stop failed: {exc}", self.symbol,
+                         price, fill.qty, self.state.equity, regime)
+            )
+            self._close(fill.qty, price, "no-protective-stop", final=True, ts=ts)
             return False
         if stop_id:
             self.state.position["stop_order_id"] = stop_id  # type: ignore[index]
@@ -789,7 +809,11 @@ class TradingBot:
             )
             self._alert("breaker", "دائرة أمان — إيقاف التداول", f"{event.reason}\nhalts until `{event.halt_until}`")
             if self.state.position:
-                self._close(float(self.state.position["qty"]), float(bar["close"]), "breaker", final=True)
+                self._close(float(self.state.position["qty"]), float(bar["close"]), "breaker",
+                            final=True, ts=ts)
+
+        if hasattr(self.executor, "clock"):  # replay: fills carry the market's time
+            self.executor.clock = lambda: ts.isoformat()
 
         # ---- manage ------------------------------------------------------ #
         closed = self._manage(bar, bar, ts)
@@ -900,6 +924,7 @@ def build_bot(
     root: str | Path = ".",
     dry_run: bool = True,
     allow_live: bool = False,
+    funding_path: str | Path | None = None,
 ) -> BotBundle:
     """Wire a feed + executor + bot from configuration."""
     root = Path(root)
@@ -924,10 +949,15 @@ def build_bot(
         )
         feed: Feed = CcxtFeed(ds, poll_seconds=config.live.poll_seconds)
     elif source == "csv":
-        from .data import read_csv
+        from .data import read_csv, read_funding_csv
 
         path = Path(data_path) if data_path else root / "data" / "replay.csv"
-        feed = ReplayFeed(read_csv(path), warmup=config.engine.warmup_bars + 20)
+        frame = read_csv(path)
+        if funding_path:  # replay the funding bot through the live code path too
+            from .data import attach_funding
+
+            frame = attach_funding(frame, read_funding_csv(funding_path))
+        feed = ReplayFeed(frame, warmup=config.engine.warmup_bars + 20)
     else:
         from .data import generate_synthetic
 

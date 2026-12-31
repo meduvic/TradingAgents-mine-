@@ -780,6 +780,28 @@ def cmd_live(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_replay(args: argparse.Namespace) -> int:
+    """شغّل منطق البوت الحيّ على بيانات تاريخية (بلا منصة) لتوليد سجلات قابلة للمقارنة."""
+    cfg = _config(args)
+    symbol = args.symbol or cfg.symbols[0]
+    bundle = build_bot(
+        cfg,
+        get_strategy(cfg.strategy.name, cfg.strategy.params),
+        symbol=symbol,
+        source="synthetic" if args.source == "synthetic" else "csv",
+        data_path=args.csv,
+        root=args.root,
+        dry_run=True,
+        allow_live=False,
+        funding_path=args.funding_csv,
+    )
+    result = bundle.bot.run(iterations=args.iterations)
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    print(f"\nالحالة والسجلات في: {Path(args.root).resolve()}")
+    print("التالي: python -m tflow drift --root " + args.root)
+    return 0
+
+
 def cmd_notify(args: argparse.Namespace) -> int:
     """Send an alert from outside the bot (systemd OnFailure, cron heartbeat).
 
@@ -922,6 +944,48 @@ def cmd_basket(args: argparse.Namespace) -> int:
         )
         print(f"📄 {out}")
     return 0
+
+
+def cmd_drift(args: argparse.Namespace) -> int:
+    """الحيّ مقابل الاختبار الرجعي: هل يعمل البوت كما اختُبر؟ (خطوة 12)"""
+    from .drift import measure_drift, render_markdown
+
+    cfg = _config(args)
+    report = measure_drift(
+        cfg, root=args.root, reports_root=args.reports_root,
+        strategy=args.strategy, symbol=args.symbol,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False, default=str))
+    else:
+        labels = {
+            "slippage": "الانزلاق %",
+            "fee": "الرسوم %",
+            "frequency": "صفقات/يوم",
+            "holding": "الاحتفاظ (يوم)",
+            "win_rate": "معدل الفوز %",
+        }
+        print("\n=== الحيّ مقابل الاختبار الرجعي ===")
+        print(f"{'البند':18s} {'الحيّ':>10s} {'المتوقّع':>10s}  الحكم")
+        for check in report.checks:
+            verdict = "—" if check.ok is None else ("✓" if check.ok else "✗")
+            live = "—" if check.live is None else f"{check.live:.4g}"
+            expected = "—" if check.expected is None else f"{check.expected:.4g}"
+            print(f"{labels.get(check.name, check.name):18s} {live:>10s} {expected:>10s}  {verdict}")
+            if check.note:
+                print(f"  ↳ {check.note}")
+        print(f"\nالحكم: {report.verdict} — {report.summary()}")
+        for note in report.notes:
+            print(f"  ⚠ {note}")
+        if not report.sources:
+            print("  (لا سجلات حيّة ولا تقرير اختبار في هذا المجلد)")
+
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(render_markdown(report), encoding="utf-8")
+        print(f"📄 {out}")
+    return 0 if report.verdict != "drifting" else 1
 
 
 def cmd_scale(args: argparse.Namespace) -> int:
@@ -1311,6 +1375,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--body", help="نص التنبيه")
     p.add_argument("--heartbeat", action="store_true", help="أرسل ملخص الحالة بدل نص حر")
     p.set_defaults(func=cmd_notify)
+
+    p = sub.add_parser("replay", help="شغّل منطق البوت الحيّ على بيانات تاريخية (ورقي، بلا منصة)")
+    common(p)  # --source already comes from common(data=True)
+    p.add_argument("--iterations", type=int, default=500, help="عدد الشموع التي يستهلكها البوت")
+    p.add_argument("--root", default="replay-run", help="مجلد السجلات والحالة")
+    p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser("drift", help="الحيّ مقابل الاختبار: الانزلاق والتكرار والاحتفاظ والفوز (خطوة 12)")
+    common(p, data=False)
+    p.add_argument("--root", default=".", help="مجلد السجلات والحالة (الافتراضي: الحالي)")
+    p.add_argument("--reports-root", dest="reports_root", default=".",
+                   help="مجلد reports/ الذي فيه تقارير الاختبار (الافتراضي: الحالي)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--out", help="اكتب تقرير Markdown لهذا المسار")
+    p.set_defaults(func=cmd_drift)
 
     p = sub.add_parser("basket", help="محفظة أعضاء متعددين: هل التنويع حقيقي؟ (خطوة 24)")
     common(p, data=False)

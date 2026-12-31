@@ -157,6 +157,8 @@ python -m tflow live --symbol BTC/USDT --i-understand-live-trading
 | `portfolio` | مخاطرة المحفظة المشتركة: السقف 5%، المتبقي، والبوتات النشطة |
 | `scale` | سلّم التوسّع: المرحلة، المضاعف، ومعوّقات الترقية (خطوة 26) |
 | `basket` | محفظة أعضاء متعددين: العائد المجمّع والتراجع والارتباط (خطوة 24) |
+| `replay` | تشغيل منطق البوت الحيّ على بيانات تاريخية (ورقي، بلا منصة) |
+| `drift` | الحيّ مقابل الاختبار: انزلاق، رسوم، تكرار، احتفاظ، معدل فوز (خطوة 12) |
 | `notify` | تنبيه من خارج البوت (`systemd OnFailure`) أو نبضة دورية بالحالة |
 
 ### أمثلة إخراج حقيقية
@@ -347,6 +349,22 @@ python -m tflow basket \
 وأعلى شارباً من كل عضو منفرد، بمتوسط ارتباط 0.09.
 التفاصيل: [`docs/portfolio-basket.md`](docs/portfolio-basket.md).
 
+### تقرير الانحراف: الحيّ مقابل الاختبار (خطوة 12)
+
+```bash
+python -m tflow replay --source csv --csv data/BTCUSDT_1h.csv --timeframe 4h \
+    --strategy breakout --iterations 2800 --root replay/
+python -m tflow drift --root replay/ --reports-root . --strategy breakout
+```
+
+يقارن: الانزلاق، الرسوم، صفقات/يوم، مدة الاحتفاظ، ومعدل الفوز — كلٌّ بنطاق تسامح.
+
+**أول تشغيل كشف خللاً حقيقياً:** `PaperExecutor.protective_stop` لم يكن يقبل
+`client_id`، فكان كل دخول ورقي يُغلق فوراً بـ`no-protective-stop` — أي أن الوضع
+الورقي لم يكن يستطيع الاحتفاظ بمركز أبداً. أُصلح، وأُضيف اختبار انحدار.
+بعد الإصلاح: **`in-line`** على نفس البيانات. التفاصيل:
+[`docs/drift-report.md`](docs/drift-report.md).
+
 ---
 
 ## البوابة التي تُسقط كل شيء: المشي للأمام
@@ -495,7 +513,7 @@ tflow/
 ## الاختبارات
 
 ```bash
-python -m pytest -q            # 254 اختباراً في ~55 ثانية
+python -m pytest -q            # 262 اختباراً في ~60 ثانية
 ```
 
 تغطي: صحة كل مؤشر (بما فيها منع التسريب المستقبلي)، محرك التنفيذ (الإغلاق/الفتح،

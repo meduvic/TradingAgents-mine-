@@ -41,12 +41,16 @@ class ScriptedStrategy(Strategy):
         out = self._empty_signals(df)
         out["range_width"] = 4.0
         idx = out.index
-        if self.long_at:
-            out.loc[idx[list(self.long_at)], "sig_long"] = True
-        if self.short_at:
-            out.loc[idx[list(self.short_at)], "sig_short"] = True
-        if self.exit_long_at:
-            out.loc[idx[list(self.exit_long_at)], "exit_long"] = True
+        # the bot feeds a growing window, so a scripted bar may not exist yet
+        def valid(bars):
+            return [i for i in bars if i < len(idx)]
+
+        if valid(self.long_at):
+            out.loc[idx[valid(self.long_at)], "sig_long"] = True
+        if valid(self.short_at):
+            out.loc[idx[valid(self.short_at)], "sig_short"] = True
+        if valid(self.exit_long_at):
+            out.loc[idx[valid(self.exit_long_at)], "exit_long"] = True
         out["stop_long"] = out["close"] - self.stop_distance
         out["stop_short"] = out["close"] + self.stop_distance
         return out
